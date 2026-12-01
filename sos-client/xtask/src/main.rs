@@ -591,9 +591,12 @@ fn probe_latest_release() -> Result<ReleaseInfo, String> {
 
     let tag = json_string_field(&body, "tag_name")
         .ok_or_else(|| "GitHub API 响应里没有 tag_name".to_string())?;
-    let url = json_string_field(&body, "browser_download_url")
-        .ok_or_else(|| "GitHub API 响应里没有 browser_download_url".to_string())?;
-    let digest = json_string_field(&body, "digest").ok_or_else(|| {
+    // 只认 win64 的 zip：release 里还有 linux/macos 资产，按顺序取第一个 URL 会拿错
+    // （实测取到过 amd64_linux.tar.xz）。
+    let (url, digest) = find_upx_asset(&body).ok_or_else(|| {
+        "GitHub 的 UPX release 里没有 win64.zip 资产".to_string()
+    })?;
+    let digest = digest.ok_or_else(|| {
         "该 release 没有公开 digest（sha256）；没有校验值就不下载 —— 请用 --upx-path 指定本地副本"
             .to_string()
     })?;
@@ -603,6 +606,43 @@ fn probe_latest_release() -> Result<ReleaseInfo, String> {
     })
 }
 
+/// 从 GitHub release 的 JSON 里挑出 win64 的 zip 资产（含它的 digest）。
+///
+/// 做法：定位 `assets` 数组，按花括号配对切出**每个 asset 对象**，再在对象内按字段名取值。
+/// 不能只按「URL 出现的位置开个窗口往后找 name」—— 实测那样会把 win32.zip 的 URL 和
+/// win64.zip 的 name 配对到一起（release 里 14 个资产，win32 排在 win64 前面）。
+/// 这些字段值都是 URL / 文件名 / 哈希，不含花括号，所以配对法在这里是安全的。
+fn find_upx_asset(body: &str) -> Option<(String, Option<String>)> {
+    let assets = body.find("\"assets\"")?;
+    let mut rest = &body[assets..];
+    while let Some(open) = rest.find('{') {
+        let candidate = &rest[open..];
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, ch) in candidate.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end?;
+        let object = &candidate[..=end];
+        let name = json_string_field(object, "name").unwrap_or_default();
+        if name.contains("win64") && name.ends_with(".zip") {
+            let url = json_string_field(object, "browser_download_url")?;
+            return Some((url, json_string_field(object, "digest")));
+        }
+        rest = &candidate[end + 1..];
+    }
+    None
+}
 /// 从一段 JSON 文本里取 `"key": "value"` 的第一个字符串值。
 ///
 /// 只按 ASCII 结构扫描、不处理转义：这三个字段是版本号 / URL / 哈希，不含引号。
@@ -1698,6 +1738,22 @@ mod tests {
         assert_eq!(parse_certutil_sha256(&two), None);
         // 长度对但不是十六进制
         assert_eq!(parse_certutil_sha256(&"z".repeat(64)), None);
+    }
+
+    #[test]
+    fn find_upx_asset_skips_non_windows_assets() {
+        // 真实响应里 linux / darwin / win32 资产都排在前面：必须按 name 选 win64.zip，
+        // 而且拿到的 URL 必须属于同一个 asset 对象（曾把 win32 的 URL 配给 win64 的 name）。
+        let body = concat!(
+            "{\"tag_name\":\"v5.3.1\",\"assets\":[",
+            "{\"browser_download_url\":\"https://x/upx-5.3.1-amd64_linux.tar.xz\",\"name\":\"upx-5.3.1-amd64_linux.tar.xz\",\"digest\":\"sha256:aaa\"},",
+            "{\"browser_download_url\":\"https://x/upx-5.3.1-win32.zip\",\"name\":\"upx-5.3.1-win32.zip\",\"digest\":\"sha256:ccc\"},",
+            "{\"browser_download_url\":\"https://x/upx-5.3.1-win64.zip\",\"name\":\"upx-5.3.1-win64.zip\",\"digest\":\"sha256:bbb\"}",
+            "]}",
+        );
+        let (url, digest) = find_upx_asset(body).expect("应选中 win64 zip");
+        assert_eq!(url, "https://x/upx-5.3.1-win64.zip");
+        assert_eq!(digest.as_deref(), Some("sha256:bbb"));
     }
 
     #[test]
