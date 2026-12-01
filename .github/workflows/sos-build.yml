@@ -58,6 +58,9 @@ env:
   # xtask 对 VCPKG_ROOT 只在**非空**时才采用（空串等同未设置），所以这里显式给空值，
   # 而不是删掉这一行（删掉就会漏出镜像里的值）。
   VCPKG_ROOT: ""
+  # sccache-action 的 GitHub Actions cache 后端 + 让 cargo 走 sccache 而不是直接调 rustc。
+  SCCACHE_GHA_ENABLED: "true"
+  RUSTC_WRAPPER: "sccache"
 
 jobs:
   build:
@@ -97,6 +100,13 @@ jobs:
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:
           version: ${{ env.LLVM_VERSION }}
+
+      - name: Set up sccache
+        # 命中 target 缓存后仍会有十来个 crate 因为 build script 重跑而重编（scrap 的
+        # build.rs 对 vcpkg 头文件目录 emit 了 rerun-if-changed），其中 librustdesk 最贵。
+        # sccache 用 GitHub Actions cache 做后端，把这些重编变成缓存命中。
+        # 不指定 sccache 版本：用 action 自己钉的那一份，避免在 workflow 里再猜一个版本号。
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2

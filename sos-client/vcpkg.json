@@ -9,7 +9,11 @@
     "opus",
     {
       "name": "ffmpeg",
+      "default-features": false,
       "features": [
+        "avcodec",
+        "avformat",
+        "swresample",
         "amf",
         "nvcodec",
         "qsv"

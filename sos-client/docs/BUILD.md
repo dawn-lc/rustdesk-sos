@@ -74,7 +74,7 @@ vcpkg 根/提交/版本、baseline、静态库 x/y 就绪、子模块是否初�
 
 | 输入 | 位置 | 固定的是什么 |
 | --- | --- | --- |
-| vcpkg 依赖清单 | `sos-client/vcpkg.json` | `dependencies`（libvpx/libyuv/aom/opus + ffmpeg[amf,nvcodec,qsv]）、`vcpkg-configuration.overlay-ports ./vcpkg`、`default-registry.baseline` 固定提交 |
+| vcpkg 依赖清单 | `sos-client/vcpkg.json` | `dependencies`（libvpx/libyuv/aom/opus + ffmpeg 的 avcodec/avformat/swresample 与 amf/nvcodec/qsv）、`vcpkg-configuration.overlay-ports ./vcpkg`、`default-registry.baseline` 固定提交 |
 | 静态库安装树 | `$VCPKG_ROOT\installed\x64-windows-static` | **必须是这里**：hwcodec 的 `build.rs` 写死读 `$VCPKG_ROOT/installed/<triplet>`（scrap 与 sos 自己的 `build.rs` 同理） |
 | Rust 版本 | `sos-client/rust-toolchain.toml` | 唯一版本来源；CI 与本机都读它，工作流里**不再写第二处** |
 | 依赖锁 | `sos-client/Cargo.lock` | 自带锁文件（独立 Cargo 项目） |
@@ -89,6 +89,11 @@ vcpkg 相关的三个开关，按场景选一个：
 | 临时换 baseline 验证 | `cargo xtask --vcpkg-commit <SHA>`（覆盖清单里的 baseline，不改文件） |
 | 自己管 vcpkg / 已装好 | `cargo xtask --no-deps`（跳过安装，但仍只读探测环境并写进 BUILD-INFO） |
 | 已有一份树、想强制对齐清单 | `cargo xtask deps --force`（静态库齐了也照 `vcpkg.json` 同步；已一致时是空操作） |
+
+**FFmpeg 只编要用的组件**：`vcpkg.json` 里 ffmpeg 关掉了默认特性，只留 `avcodec` /
+`avformat` / `swresample` 与三种硬件编码器（amf / nvcodec / qsv）。`hwcodec` 的 C++ 与
+Rust 侧都没有用到 `swscale` / `avfilter` / `avdevice`，编它们纯属浪费 —— 实测冷构建里
+FFmpeg 一家占 19 分钟，裁掉后明显变短，已装静态库也一并变小。
 
 **UPX 版本按项目策略不固定**：永远跟随上游最新 release，并强制校验该 release 公布的
 sha256。理由是压缩器只影响体积，钉死会让有已知问题的旧二进制长期留在发布链上。
