@@ -30,7 +30,8 @@ baseline、本次用到的 vcpkg 包版本、UPX 路径与版本、产物路径/
 | Git | `winget install --id Git.Git -e` | 取 `libs/hbb_common` 子模块、按 baseline 拉 vcpkg |
 
 **vcpkg 不用手动装。** `cargo xtask` 发现没有 vcpkg 时，会按 `vcpkg.json` 里的
-baseline 提交浅克隆到 `sos-client\.sos-build\vcpkg` 并 bootstrap，再用 manifest 模式装依赖。
+baseline 提交浅克隆到 `sos-client\.sos-build\vcpkg`，再按仓库里 `scripts/vcpkg-tool-metadata.txt`
+记录的版本用 `curl` 下载 `vcpkg.exe`，最后用 manifest 模式装依赖。
 想用现成的 vcpkg 树就设 `VCPKG_ROOT` 或传 `--vcpkg-root`。
 
 ## 2. 三条命令
@@ -160,7 +161,7 @@ WebRTC 等），所以工作流给构建步骤 90 分钟上限、job 120 分钟�
 | `rc.exe` 找不到 / winres 编译失败 | 没有 Windows SDK（Build Tools 没带 Recommended） | 按 §1 重装 Build Tools（`--includeRecommended`） |
 | `libs/hbb_common/Cargo.toml` 不存在 | 子模块没初始化 | `git submodule update --init --recursive` |
 | `rustup show active-toolchain` 报 `toolchain ... is not installed` | `rust-toolchain.toml` 钉的版本还没装，而 `show` 只显示不安装 | `rustup toolchain install`（不带参数，在 `sos-client` 内执行） |
-| vcpkg 拉取失败（clone / fetch / bootstrap 报网络错） | 代理或离线 | 设 `HTTPS_PROXY`；离线则 `--vcpkg-root` 指向已装好的 vcpkg，再 `--no-deps` |
+| vcpkg 拉取失败（clone / fetch / 下载 vcpkg.exe 报网络错） | 代理或离线 | 设 `HTTPS_PROXY`；xtask 对下载有 3 次重试，仍失败则 `--vcpkg-root` 指向已装好的 vcpkg（可配 `--no-deps`） |
 | `cargo xtask` 卡在 `vcpkg install` 很久 | 首次编 FFmpeg，属正常 | 等；构建日志在 `<vcpkg>\buildtrees\`。想单独先装：`cargo xtask deps` |
 | `doctor` 提示「vcpkg 检出不在 baseline 上」 | 复用了别的检出（`VCPKG_ROOT` 指向旧树） | 要对齐清单：`cargo xtask deps --force`；要逐字节复现：`--vcpkg-root` 到干净目录 |
 | UPX 被安全软件拦 / `upx -t` 失败 | 杀软启发式拦截（UPX 壳 + 远程控制程序是经典组合） | `cargo xtask --no-upx` 出未压缩版；或把 `tools\upx\` 加白名单 |

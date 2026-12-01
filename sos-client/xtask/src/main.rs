@@ -569,53 +569,53 @@ fn resolve_upx_release(url_override: Option<&str>) -> Result<ReleaseInfo, String
 
 /// 问 GitHub API 要最新 release 的版本 / win64 直链 / sha256。
 ///
-/// 用 PowerShell 解析 JSON，而不是自己写一个解析器，也不是引入 serde：
-/// xtask 保持零依赖（否则 `cargo xtask` 上线前要先编译几十个 crate），
-/// 而 PowerShell 自带可靠的 JSON 实现。这是一次性开销（仅在没有本地副本时
-/// 发生），200ms 左右可以接受。
+/// 用系统自带的 curl.exe 取 JSON，再用极小的字符串扫描挑出三个字段，不引 serde：
+/// xtask 刻意零依赖（否则 `cargo xtask` 上线前要先编几十个 crate），响应里的字段名
+/// 也是固定的（`tag_name` / `browser_download_url` / `digest`），没必要为此引入 JSON
+/// 解析器，更不该为此去调 PowerShell。
 fn probe_latest_release() -> Result<ReleaseInfo, String> {
-    // 只取三个字段，用换行分隔，保持输出极小且好解析
-    let script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-         $h=@{{'User-Agent'='rustdesk-sos-xtask';'Accept'='application/vnd.github+json'}}; \
-         $r=Invoke-RestMethod -Uri '{api}' -Headers $h -TimeoutSec 30; \
-         $a=$r.assets | Where-Object {{ $_.name -like '*win64.zip' }} | Select-Object -First 1; \
-         if (-not $a) {{ throw 'no win64 asset in latest release' }}; \
-         Write-Output $r.tag_name; \
-         Write-Output $a.browser_download_url; \
-         Write-Output $a.digest",
-        api = ps_quote(UPX_RELEASES_API)
-    );
+    let tmp = std::env::temp_dir().join(format!("sos-upx-release-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let result = http_download(UPX_RELEASES_API, &tmp).and_then(|()| {
+        std::fs::read_to_string(&tmp).map_err(|e| format!("读取 GitHub 响应失败：{e}"))
+    });
+    let _ = std::fs::remove_file(&tmp);
+    let body = result?;
 
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("无法启动 powershell 查询 UPX 最新版本：{e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        let msg = msg.trim();
+    if !body.trim_start().starts_with('{') {
         return Err(format!(
-            "查询 UPX 最新版本失败：{}\n\
-             离线环境请用 --upx-path 指定本地 upx.exe，或 --no-upx-fetch 直接不压缩。",
-            if msg.is_empty() {
-                "（无输出）"
-            } else {
-                msg
-            }
+            "GitHub API 没有返回 JSON（可能是限流或代理拦截）：\n{}",
+            body.trim().chars().take(200).collect::<String>()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_release_probe(&text).ok_or_else(|| {
-        format!(
-            "无法从 GitHub API 响应中解析出 UPX 发行信息：\n{}\n\
-             （GitHub 可能没有为该资产公开 digest；此时请用 --upx-path 指定本地副本）",
-            text.trim()
-        )
+
+    let tag = json_string_field(&body, "tag_name")
+        .ok_or_else(|| "GitHub API 响应里没有 tag_name".to_string())?;
+    let url = json_string_field(&body, "browser_download_url")
+        .ok_or_else(|| "GitHub API 响应里没有 browser_download_url".to_string())?;
+    let digest = json_string_field(&body, "digest").ok_or_else(|| {
+        "该 release 没有公开 digest（sha256）；没有校验值就不下载 —— 请用 --upx-path 指定本地副本"
+            .to_string()
+    })?;
+
+    parse_release_probe(&format!("{tag}\n{url}\n{digest}")).ok_or_else(|| {
+        format!("GitHub 返回的 UPX 发行信息不合规：tag={tag} url={url} digest={digest}")
     })
 }
 
-/// 解析 [`probe_latest_release`] 的 PowerShell 输出（三行：tag / url / digest）。
+/// 从一段 JSON 文本里取 `"key": "value"` 的第一个字符串值。
+///
+/// 只按 ASCII 结构扫描、不处理转义：这三个字段是版本号 / URL / 哈希，不含引号。
+fn json_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// 解析三行发行信息（tag / url / digest），由 [`probe_latest_release`] 从 JSON 里取出。
 ///
 /// 独立成纯函数便于单测 —— 这里做的每一项校验都是「宁可失败也不要
 /// 用未经验证的二进制」。
@@ -733,71 +733,56 @@ fn fetch_upx(root: &Path, url_override: Option<&str>) -> Result<PathBuf, String>
     Ok(exe)
 }
 
-/// 下载 `url` 到 `dest`。
+/// 下载 `url` 到 `dest`（只依赖系统自带的 curl.exe，不再退回 PowerShell）。
 ///
-/// 优先用系统自带的 `curl.exe`（Windows 10 1803+）：它有真实的超时和重试，
-/// 而 `Invoke-WebRequest` 在慢链路上容易一直挂着。两者都不引入 Rust 依赖 ——
-/// xtask 刻意保持零依赖，否则 `cargo xtask` 自己就要先编译几十个 crate。
-fn http_download(url: &str, dest: &Path) -> Result<(), String> {
+/// 为什么要自己重试：GitHub Releases 偶发返回非 2xx（实测见过 HTTP 618），
+/// 一次抖动就让整轮构建失败并不值得。curl 自带 `--retry` 处理连接层重试，
+/// 这里再加两轮整体重试覆盖「服务端瞬时错误」。
+pub(crate) fn http_download(url: &str, dest: &Path) -> Result<(), String> {
     let dest_str = dest.to_string_lossy().to_string();
-
-    let curl = Command::new("curl.exe")
-        .args([
-            "-fsSL", // 静默 + 失败时返回非零（-f 是关键：否则 404 也会写出响应体）
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "300",
-            "-o",
-            &dest_str,
-            url,
-        ])
-        .status();
-    match curl {
-        Ok(s) if s.success() => return Ok(()),
-        Ok(s) => {
-            return Err(format!(
-                "curl 下载失败（{s}）—— 检查网络/代理，或改用 --upx-url 指定镜像"
-            ))
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
+            println!("重试第 {attempt} 次……");
         }
-        Err(_) => {
-            // curl.exe 不存在（老系统 / 精简镜像），退到 PowerShell
-        }
-    }
-
-    let script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
-         [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
-         Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing",
-        ps_quote(url),
-        ps_quote(&dest_str)
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("既没有 curl.exe 也无法启动 powershell：{e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        let msg = msg.trim();
-        return Err(format!(
-            "PowerShell 下载失败：{}",
-            if msg.is_empty() {
-                "（无输出）"
-            } else {
-                msg
+        let status = Command::new("curl.exe")
+            .args([
+                "-fsSL", // -f 是关键：否则 404 也会把响应体写成文件
+                // 带一个明确的 UA：GitHub 的 release CDN 对没有 UA 的下载器会回 618，
+                // vcpkg 自己的 bootstrap 就踩过（实测 CI 里 bootstrap 因此失败）。
+                "-H",
+                "User-Agent: rustdesk-sos-xtask",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--retry-all-errors",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "300",
+                "-o",
+                &dest_str,
+                url,
+            ])
+            .status();
+        match status {
+            Ok(s) if s.success() => return Ok(()),
+            Ok(s) => last = format!("curl 退出码非零（{s}）"),
+            Err(e) => {
+                return Err(format!(
+                    "找不到 curl.exe（Windows 10 1803+ 自带）：{e}\n\
+                     没有 curl 时请用 --upx-path 指定本地 upx.exe，或 --vcpkg-root 指向现成的 vcpkg。"
+                ))
             }
-        ));
+        }
     }
-    Ok(())
+    Err(format!(
+        "下载失败：{last}\n地址：{url}\n\
+         检查网络/代理；离线环境改用 --upx-path / --vcpkg-root 指向本地已有的副本。"
+    ))
 }
-
-/// 转义 PowerShell 单引号字符串里的单引号（`'` → `''`）。
-fn ps_quote(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
 /// 计算文件的 sha256（小写 hex）。
 ///
 /// 用 `certutil`：所有 Windows 都自带，不必为了一个哈希引入 sha2 crate。
@@ -844,45 +829,22 @@ fn parse_certutil_sha256(text: &str) -> Option<String> {
     }
 }
 
-/// 解压 zip 到 `dest`。
-///
-/// 用 `tar.exe -xf`（Windows 10 1803+ 自带的 bsdtar，能读 zip），
-/// 比 `Expand-Archive` 快得多，老系统上再退回去。
+/// 解压 zip 到 `dest`（用 Windows 10 1803+ 自带的 bsdtar，不依赖 PowerShell）。
 fn unzip_archive(zip: &Path, dest: &Path) -> Result<(), String> {
-    let tar = Command::new("tar.exe")
+    let status = Command::new("tar.exe")
         .arg("-xf")
         .arg(zip)
         .arg("-C")
         .arg(dest)
-        .status();
-    match tar {
-        Ok(s) if s.success() => return Ok(()),
-        Ok(s) => return Err(format!("tar 解压失败（{s}）")),
-        Err(_) => {
-            // tar.exe 不存在，退到 PowerShell
-        }
-    }
-
-    let script = format!(
-        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        ps_quote(&zip.to_string_lossy()),
-        ps_quote(&dest.to_string_lossy())
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|e| format!("既没有 tar.exe 也无法启动 powershell：{e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr);
-        let msg = msg.trim();
-        return Err(format!(
-            "解压失败：{}",
-            if msg.is_empty() {
-                "（无输出）"
-            } else {
-                msg
-            }
-        ));
+        .status()
+        .map_err(|e| {
+            format!(
+                "找不到 tar.exe（Windows 10 1803+ 自带）：{e}\n\
+                 解压失败时请用 --upx-path 指定已解压的 upx.exe，或 --no-upx 不压缩。"
+            )
+        })?;
+    if !status.success() {
+        return Err(format!("tar 解压 {} 失败（{status}）", zip.display()));
     }
     Ok(())
 }
@@ -1739,8 +1701,10 @@ mod tests {
     }
 
     #[test]
-    fn ps_quote_escapes_single_quotes() {
-        assert_eq!(ps_quote("plain"), "plain");
-        assert_eq!(ps_quote(r"C:\it's"), r"C:\it''s");
+    fn json_string_field_picks_first_value() {
+        let body = r#"{"tag_name":"v5.3.0","assets":[{"name":"upx-5.3.0-win64.zip","digest":"sha256:abc"}]}"#;
+        assert_eq!(json_string_field(body, "tag_name").as_deref(), Some("v5.3.0"));
+        assert_eq!(json_string_field(body, "digest").as_deref(), Some("sha256:abc"));
+        assert_eq!(json_string_field(body, "missing"), None);
     }
 }

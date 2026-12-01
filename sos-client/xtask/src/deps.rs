@@ -595,19 +595,10 @@ fn prepare_vcpkg(root: &Path, commit: &str) -> Result<(), String> {
     }
 
     if !exe.is_file() {
-        println!("bootstrap vcpkg（首次会下载 vcpkg.exe）……");
-        let status = Command::new("cmd")
-            .args(["/c", "bootstrap-vcpkg.bat", "-disableMetrics"])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|e| format!("无法启动 bootstrap-vcpkg.bat：{e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "bootstrap-vcpkg.bat 失败（{status}）。它要联网下载 vcpkg.exe；\
-                 离线环境请用 --vcpkg-root 指向现成的 vcpkg。"
-            ));
-        }
+        // 不调用 bootstrap-vcpkg.bat：它是 scripts/bootstrap.ps1 的包装（等于让构建链
+        // 依赖 PowerShell），而且下载**没有重试** —— 实测 GitHub Releases 偶发返回
+        // HTTP 618 就直接把整轮构建打挂。这里自己读版本号、自己用 curl 下载并重试。
+        download_vcpkg_exe(root)?;
     }
     if !exe.is_file() {
         return Err(format!("bootstrap 之后仍然没有 {}", exe.display()));
@@ -615,6 +606,43 @@ fn prepare_vcpkg(root: &Path, commit: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 按仓库里记录的工具版本下载 `vcpkg.exe`（只依赖 curl.exe，失败会重试）。
+///
+/// 版本号来自 `scripts/vcpkg-tool-metadata.txt`（vcpkg 自己的 bootstrap 也读同一个文件），
+/// 所以「用哪个 vcpkg 工具版本」仍由仓库这次检出的提交决定，不在本文件里另钉一份。
+/// 下载后跑一次 `vcpkg version`：既能确认文件完整，也能在日志里留下实际版本。
+fn download_vcpkg_exe(root: &Path) -> Result<(), String> {
+    let exe = root.join("vcpkg.exe");
+    let meta = root.join("scripts").join("vcpkg-tool-metadata.txt");
+    let text = fs::read_to_string(&meta).map_err(|e| {
+        format!(
+            "读不到 {}（vcpkg 检出不完整？）：{e}",
+            meta.display()
+        )
+    })?;
+    let tag = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("VCPKG_TOOL_RELEASE_TAG="))
+        .map(str::to_string)
+        .find(|t| !t.is_empty())
+        .ok_or_else(|| format!("{} 里没有 VCPKG_TOOL_RELEASE_TAG", meta.display()))?;
+
+    let url = format!("https://github.com/microsoft/vcpkg-tool/releases/download/{tag}/vcpkg.exe");
+    println!("下载 vcpkg.exe（工具版本 {tag}）：{url}");
+    crate::http_download(&url, &exe)?;
+
+    match first_line(&exe, &["version"]) {
+        Some(version) => {
+            println!("{version}");
+            Ok(())
+        }
+        None => Err(format!(
+            "下载到的 {} 无法运行（可能是代理返回的错误页，或被杀软隔离）。\n\
+             可改用 --vcpkg-root 指向一台已经 bootstrap 好的 vcpkg。",
+            exe.display()
+        )),
+    }
+}
 /// 在 sos-client 目录跑 manifest 模式的 vcpkg install（幂等）。
 ///
 /// 安装树由 VCPKG_ROOT 决定，与上游 build.py 的 --x-install-root=$VCPKG_ROOT/installed
