@@ -17,6 +17,7 @@
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / CPU / 环境事实。**动手前先读对应主题** |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 刻意留下的行为与系统级限制，**不要当 bug 修** |
 | [`README.md`](README.md) | 面向人的构建 / 运行 / 部署说明 |
+| [`docs/BUILD.md`](docs/BUILD.md) | 可复现构建：全新 Windows 前置、`doctor` / `deps` / 参数、vcpkg baseline、CI、故障排查 |
 
 > 这份文件会被自动加载进上下文，**有字节预算**（超了会被静默截断）。新增内容前先想
 > 清楚它是否属于「规则」；属于「为什么这么写」「踩过什么坑」的，放 `docs/PITFALLS.md`。
@@ -293,6 +294,9 @@ rust-analyzer 又慢又吃内存（实测 11.8 GB）**是正常的**，不是卡
 ## 4. 构建与发布
 
 入口 `cargo xtask`（**只在本目录有效**，别名从当前工作目录向上找 `.cargo/config.toml`）。
+缺环境先 `cargo xtask doctor`（只自检，缺什么给 winget 修复命令）；`cargo xtask deps` 只装
+依赖不编译；自己管 vcpkg 用 `--no-deps`。静态依赖走 manifest 模式，版本锚点是
+`vcpkg.json` 的 baseline，Rust 版本只有 `rust-toolchain.toml` —— **别在别处再钉一遍**。详见 [`docs/BUILD.md`](docs/BUILD.md)。
 
 流程：`cargo build --release` → 校验 PE 头 → 复制到 `dist\` → `upx --best --lzma`
 压副本 → PE 头再校验 → `upx -t` 回读 → 打印体积对比。

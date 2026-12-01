@@ -43,6 +43,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+mod deps;
+
 // ── 配置 ──
 
 /// 产物名（不含平台后缀）
@@ -182,9 +184,52 @@ fn main() -> ExitCode {
 
 fn run(opts: Options) -> Result<ExitCode, String> {
     let root = project_root()?;
+
+    // 自检只读：不下载、不安装、不编译，所以放在依赖准备之前。
+    if opts.mode == Mode::Doctor {
+        return match deps::doctor(&root, &opts) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("错误：{e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+
+    // 依赖准备对 Build 和 Deps 都做；--no-deps 只跳过安装，仍然探测环境（只读），
+    // 这样 BUILD-INFO.txt 里照样能记下实际用的 vcpkg / 工具链版本。
+    let env = if opts.no_deps {
+        deps::detect(&root, &opts)
+    } else {
+        deps::ensure(&root, &opts)?
+    };
+
+    if opts.mode == Mode::Deps {
+        println!();
+        println!("静态库目录：{}", deps::lib_dir(&env.vcpkg_root).display());
+        println!("vcpkg 提交：{}", env.vcpkg_commit.as_deref().unwrap_or("未知"));
+        println!("下一步：cargo xtask");
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let built = root.join("target").join("release").join(exe_file_name());
 
-    build(&root, &opts)?;
+    step("依赖");
+    println!("vcpkg       : {}", env.vcpkg_root.display());
+    println!(
+        "vcpkg 提交  : {}",
+        env.vcpkg_commit.as_deref().unwrap_or("未知（不是 git 检出）")
+    );
+    println!(
+        "静态库      : {}",
+        if env.missing_libs.is_empty() {
+            "就绪".to_string()
+        } else {
+            format!("缺 {}（加 --no-deps 时不会补）", env.missing_libs.join(", "))
+        }
+    );
+
+    build(&root, &opts, &env)?;
 
     // target/release 是 cargo 的原样输出，必须**原封不动地留着**，
     // 否则下次 cargo 会认为产物过期而重新链接。
@@ -224,6 +269,10 @@ fn run(opts: Options) -> Result<ExitCode, String> {
     if opts.no_upx {
         step("跳过 UPX（--no-upx）");
         println!("未压缩产物：{}  ({})", out.display(), fmt_size(raw));
+        // 没压缩也要写凭据：这份产物同样要被审计/复现。
+        if let Err(e) = write_build_info(&out_dir, &out, &root, &opts, &env, None) {
+            eprintln!("写入 BUILD-INFO.txt 失败：{e}");
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -263,7 +312,8 @@ fn run(opts: Options) -> Result<ExitCode, String> {
         }
     };
     println!("UPX：{}", upx.display());
-    if let Some(v) = upx_version(&upx) {
+    let upx_ver = upx_version(&upx);
+    if let Some(v) = &upx_ver {
         println!("版本：{v}");
     }
 
@@ -311,6 +361,18 @@ fn run(opts: Options) -> Result<ExitCode, String> {
         100.0
     };
 
+    // 凭据和产物放一起：拿到 exe 的人能查到它由什么构建出来的。
+    if let Err(e) = write_build_info(
+        &out_dir,
+        &out,
+        &root,
+        &opts,
+        &env,
+        Some((&upx, upx_ver.clone())),
+    ) {
+        eprintln!("写入 BUILD-INFO.txt 失败：{e}");
+    }
+
     step("完成");
     println!("压缩前：{}", fmt_size(raw));
     println!("压缩后：{}", fmt_size(new));
@@ -329,7 +391,7 @@ fn run(opts: Options) -> Result<ExitCode, String> {
 
 // ── 构建 ──
 
-fn build(root: &Path, opts: &Options) -> Result<(), String> {
+fn build(root: &Path, opts: &Options, env: &deps::Env) -> Result<(), String> {
     step("cargo build --release");
     let manifest = root.join("Cargo.toml");
     if !manifest.is_file() {
@@ -345,12 +407,31 @@ fn build(root: &Path, opts: &Options) -> Result<(), String> {
     argv.extend(opts.cargo_args.iter().cloned());
     println!("cargo {}", argv.join(" "));
 
-    let status = Command::new(cargo_exe())
+    let mut command = Command::new(cargo_exe());
+    command
         .args(&argv)
         .current_dir(root)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    // 四份 build.rs 都按 VCPKG_ROOT 找 installed/<triplet>。只有那棵树真的存在时才覆盖，
+    // 否则（比如 --no-deps 且本机没装 vcpkg）留着调用方原样环境，让 build.rs 自己报出
+    // 它熟悉的那个错误，而不是被指到一个空目录上。
+    if env.vcpkg_root.join("installed").is_dir() {
+        command.env("VCPKG_ROOT", &env.vcpkg_root);
+        // scrap / sos 与 hwcodec 对已装树的解析顺序不同：清掉这个变量，四份 build.rs
+        // 才会都落在同一棵 installed 上。
+        command.env_remove("VCPKG_INSTALLED_ROOT");
+    }
+    if let Some((dir, _)) = &env.libclang {
+        // 只在调用方没自己指定时才补：显式设置优先。
+        if std::env::var_os("LIBCLANG_PATH").is_none() {
+            command.env("LIBCLANG_PATH", dir);
+        }
+    }
+
+    let status = command
         .status()
         .map_err(|e| format!("无法启动 cargo：{e}"))?;
     if !status.success() {
@@ -903,6 +984,197 @@ fn upx_version(upx: &Path) -> Option<String> {
     text.lines().next().map(|l| l.trim().to_string())
 }
 
+// ── 构建信息（BUILD-INFO.txt） ──
+
+/// 复现这份产物需要知道的全部输入。
+///
+/// 写在交付物旁边而不是打进 exe：产物要保持最小，而凭据要能被 diff、被 CI 上传、
+/// 被人在拿到 exe 时对照着查。
+fn write_build_info(
+    out_dir: &Path,
+    artifact: &Path,
+    root: &Path,
+    opts: &Options,
+    env: &deps::Env,
+    upx: Option<(&Path, Option<String>)>,
+) -> Result<PathBuf, String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("rustdesk-sos 构建信息".to_string());
+    lines.push("换机器复现同一份产物时对照这里的版本；UPX 版本按项目策略不固定。".to_string());
+    lines.push(String::new());
+    lines.push(format!("构建时间(UTC)   : {}", utc_now()));
+    lines.push(format!(
+        "构建参数        : {}",
+        if opts.cargo_args.is_empty() {
+            "默认（hwcodec 硬件编码开启）".to_string()
+        } else {
+            opts.cargo_args.join(" ")
+        }
+    ));
+
+    if let Some(repo) = root.parent() {
+        let commit = git_capture(repo, &["rev-parse", "HEAD"]);
+        let branch = git_capture(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let status = git_capture(repo, &["status", "--porcelain"]);
+        lines.push(format!("git 提交        : {}", opt_or_dash(commit)));
+        lines.push(format!("git 分支        : {}", opt_or_dash(branch)));
+        lines.push(format!(
+            "git 工作区      : {}",
+            match status {
+                Some(text) if text.trim().is_empty() => "干净".to_string(),
+                Some(_) => "有未提交改动".to_string(),
+                None => "未知（git 不可用）".to_string(),
+            }
+        ));
+    }
+
+    // -Vv 是多行的：第一行给标签，其余行缩进对齐（"binary: rustc" 是噪音，跳过）
+    if let Some(text) = capture("rustc", &["-Vv"]) {
+        let details: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("binary:"))
+            .take(3)
+            .collect();
+        for (i, line) in details.iter().enumerate() {
+            let label = if i == 0 {
+                "rustc           :"
+            } else {
+                "                  "
+            };
+            lines.push(format!("{label} {line}"));
+        }
+    }
+    if let Some(text) = capture("cargo", &["--version"]) {
+        lines.push(format!("cargo           : {}", text.trim()));
+    }
+
+    lines.push(format!("MSVC            : {}", describe_tool(&env.msvc)));
+    lines.push(format!("Windows SDK     : {}", describe_path(&env.sdk_rc)));
+    lines.push(format!("libclang        : {}", describe_tool(&env.libclang)));
+    lines.push(format!("vcpkg 根        : {}", env.vcpkg_root.display()));
+    lines.push(format!("vcpkg 提交      : {}", opt_or_dash(env.vcpkg_commit.clone())));
+    lines.push(format!("vcpkg 版本      : {}", opt_or_dash(env.vcpkg_version.clone())));
+    lines.push(format!("vcpkg baseline  : {}", opt_or_dash(env.baseline.clone())));
+    let packages = deps::package_list(root, &env.vcpkg_root);
+    if packages.is_empty() {
+        lines.push("vcpkg 包        : （vcpkg list 无输出）".to_string());
+    } else {
+        for (i, pkg) in packages.iter().enumerate() {
+            let label = if i == 0 {
+                "vcpkg 包        :"
+            } else {
+                "                 "
+            };
+            lines.push(format!("{label} {pkg}"));
+        }
+    }
+
+    match upx {
+        Some((path, version)) => {
+            lines.push(format!("UPX             : {}", path.display()));
+            lines.push(format!("UPX 版本        : {}", opt_or_dash(version)));
+        }
+        None => lines.push("UPX             : 未压缩（--no-upx）".to_string()),
+    }
+
+    lines.push(String::new());
+    let size = file_len(artifact)?;
+    lines.push(format!("产物            : {}", artifact.display()));
+    lines.push(format!("大小            : {}（{size} 字节）", fmt_size(size)));
+    match sha256_of(artifact) {
+        Ok(sha) => lines.push(format!("sha256          : {sha}")),
+        Err(e) => lines.push(format!("sha256          : 计算失败（{e}）")),
+    }
+
+    let path = out_dir.join("BUILD-INFO.txt");
+    std::fs::write(&path, lines.join("\r\n") + "\r\n")
+        .map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    Ok(path)
+}
+
+fn capture(exe: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn git_capture(repo: &Path, args: &[&str]) -> Option<String> {
+    let mut argv: Vec<String> = vec!["-C".to_string(), repo.display().to_string()];
+    argv.extend(args.iter().map(|s| s.to_string()));
+    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    capture("git", &refs)
+}
+
+fn opt_or_dash(value: Option<String>) -> String {
+    let text = value.unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() {
+        "-".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn describe_path(value: &Option<PathBuf>) -> String {
+    match value {
+        Some(p) => p.display().to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn describe_tool(value: &Option<(PathBuf, Option<String>)>) -> String {
+    match value {
+        Some((path, Some(version))) => format!("{}（{version}）", path.display()),
+        Some((path, None)) => path.display().to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// 当前 UTC 时间（YYYY-MM-DDTHH:MM:SSZ）。
+///
+/// 自己算而不是引 chrono：xtask 零依赖，而这里只要一个时间戳。
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc(secs)
+}
+
+fn format_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// 自 1970-01-01 起的天数 → 公历年月日（Howard Hinnant 的 civil_from_days）。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 // ── 参数 ──
 
 #[derive(Clone, Copy)]
@@ -912,16 +1184,36 @@ enum Level {
     Fast,
 }
 
+/// 子命令。
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// 默认：必要时准备静态依赖 → 编译 → 打包
+    Build,
+    /// 只做环境自检，不下载、不安装、不编译
+    Doctor,
+    /// 只准备 vcpkg 静态依赖
+    Deps,
+}
+
 struct Options {
+    mode: Mode,
     no_upx: bool,
     /// 禁止自动下载（离线环境 / 想自己控制用哪一份）
     no_upx_fetch: bool,
+    /// 跳过静态依赖准备（自己管 vcpkg 的人用）
+    no_deps: bool,
+    /// 即使静态库已存在也按 manifest 同步（版本漂移时用）
+    force: bool,
     lzma: bool,
     level: Level,
     out_dir: Option<String>,
     upx_path: Option<String>,
     /// 自定义下载地址（内网镜像 / 代理）
     upx_url: Option<String>,
+    /// vcpkg 检出目录；缺省用 VCPKG_ROOT，再缺省用工作区内 .sos-build/vcpkg
+    vcpkg_root: Option<String>,
+    /// 覆盖 vcpkg.json 里的 baseline 提交
+    vcpkg_commit: Option<String>,
     /// `--` 之后的内容，原样交给 cargo build
     cargo_args: Vec<String>,
 }
@@ -930,13 +1222,18 @@ impl Options {
     /// 返回 `Ok(None)` 表示只需要打印帮助
     fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Option<Self>, String> {
         let mut opts = Options {
+            mode: Mode::Build,
             no_upx: false,
             no_upx_fetch: false,
+            no_deps: false,
+            force: false,
             lzma: true,
             level: Level::Best,
             out_dir: None,
             upx_path: None,
             upx_url: None,
+            vcpkg_root: None,
+            vcpkg_commit: None,
             cargo_args: Vec::new(),
         };
 
@@ -944,6 +1241,18 @@ impl Options {
             match arg.as_str() {
                 // 子命令：与缺省行为相同；显式接受以免被当成未知参数
                 "release" | "build" => {}
+                "doctor" => opts.mode = Mode::Doctor,
+                "deps" => opts.mode = Mode::Deps,
+                "--no-deps" => opts.no_deps = true,
+                "--force" => opts.force = true,
+                "--vcpkg-root" => {
+                    let v = args.next().ok_or("--vcpkg-root 需要一个路径")?;
+                    opts.vcpkg_root = Some(v);
+                }
+                "--vcpkg-commit" => {
+                    let v = args.next().ok_or("--vcpkg-commit 需要一个提交号")?;
+                    opts.vcpkg_commit = Some(v);
+                }
                 "--" => {
                     opts.cargo_args.extend(args);
                     break;
@@ -977,6 +1286,10 @@ impl Options {
                     // 支持 --level=fast 这种写法
                     if let Some(v) = other.strip_prefix("--level=") {
                         opts.level = parse_level(v)?;
+                    } else if let Some(v) = other.strip_prefix("--vcpkg-root=") {
+                        opts.vcpkg_root = Some(v.to_string());
+                    } else if let Some(v) = other.strip_prefix("--vcpkg-commit=") {
+                        opts.vcpkg_commit = Some(v.to_string());
                     } else if let Some(v) = other.strip_prefix("--out-dir=") {
                         opts.out_dir = Some(v.to_string());
                     } else if let Some(v) = other.strip_prefix("--upx-path=") {
@@ -993,6 +1306,28 @@ impl Options {
     }
 }
 
+impl Options {
+    /// deps 模块的测试需要一个 Options；放在这里以免测试里重复构造。
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Options {
+            mode: Mode::Build,
+            no_upx: false,
+            no_upx_fetch: false,
+            no_deps: false,
+            force: false,
+            lzma: true,
+            level: Level::Best,
+            out_dir: None,
+            upx_path: None,
+            upx_url: None,
+            vcpkg_root: None,
+            vcpkg_commit: None,
+            cargo_args: Vec::new(),
+        }
+    }
+}
+
 fn parse_level(v: &str) -> Result<Level, String> {
     match v {
         "best" => Ok(Level::Best),
@@ -1005,12 +1340,26 @@ fn parse_level(v: &str) -> Result<Level, String> {
 fn print_help() {
     println!(
         "\
-cargo xtask —— sos-client 发布构建（编译 + 复制 + UPX 压缩 + 校验）
+cargo xtask —— sos-client 发布构建（依赖准备 + 编译 + 复制 + UPX 压缩 + 校验 + 构建信息）
 
 用法：
-  cargo xtask [选项] [-- <cargo build 的额外参数>]
+  cargo xtask [build] [选项] [-- <cargo build 的额外参数>]
+  cargo xtask doctor                    只做环境自检（不下载 / 不安装 / 不编译）
+  cargo xtask deps                      只准备 vcpkg 静态依赖（不编译）
+
+子命令：
+  （缺省）/ build / release             完整构建：准备静态依赖 → cargo build --release →
+                                        复制到 {DEFAULT_OUT_DIR} → UPX 压缩副本 → 校验 →
+                                        写 {DEFAULT_OUT_DIR}/BUILD-INFO.txt
+  doctor                                环境自检：rustc / MSVC / Windows SDK / libclang /
+                                        git / vcpkg / 静态依赖，缺什么直接给修复命令
+  deps                                  只准备 vcpkg 静态依赖（manifest 模式，幂等）
 
 选项：
+  --no-deps               跳过静态依赖准备（自己管 vcpkg 时用）
+  --force                 即使静态库已存在也按 vcpkg.json 同步（版本漂移时用）
+  --vcpkg-root <PATH>     vcpkg 检出目录；缺省先看 VCPKG_ROOT，再看 .sos-build/vcpkg
+  --vcpkg-commit <SHA>    覆盖 vcpkg.json 里的 baseline（默认用 manifest 钉的那个提交）
   --no-upx                只复制不压缩
   --no-upx-fetch          找不到 UPX 时不自动下载（离线/受控环境）
   --no-lzma               不用 LZMA（体积略大、解压稍快）
@@ -1021,9 +1370,17 @@ cargo xtask —— sos-client 发布构建（编译 + 复制 + UPX 压缩 + 校�
   --upx-url <URL>         从指定地址下载 UPX（内网镜像/代理）
   -h, --help              显示本帮助
 
+静态依赖（vcpkg）：
+  清单在 sos-client/vcpkg.json（依赖 + overlay-ports ./vcpkg + baseline 固定提交），
+  安装树落在 <vcpkg>/installed/x64-windows-static —— hwcodec / scrap / sos 的 build.rs
+  都按 VCPKG_ROOT 找这份。没有 vcpkg 时 xtask 会按 baseline 克隆到 .sos-build/vcpkg。
+  首次安装会编译 FFmpeg，约 30-40 分钟；之后是幂等的。
+
 产物：
   target/release/{BIN_NAME}.exe   cargo 原样输出，**不压缩**（保证增量编译正常）
   {DEFAULT_OUT_DIR}/{BIN_NAME}.exe        最终交付物（UPX 压缩后）
+  {DEFAULT_OUT_DIR}/BUILD-INFO.txt        复现凭据（git / rustc / vcpkg / LLVM / MSVC / UPX /
+                                         产物大小与 sha256）
 
 UPX 查找顺序：
   --upx-path > 环境变量 UPX_PATH > 本机 {VENDORED_UPX_DIR}/ 下的副本
@@ -1039,9 +1396,10 @@ UPX 查找顺序：
 
 示例：
   cargo xtask
+  cargo xtask doctor
   cargo xtask --no-upx
-  cargo xtask --no-upx-fetch
   cargo xtask --out-dir out -- --offline
+  cargo xtask -- --no-default-features      纯软件编码版（不链接 FFmpeg）
 
 注意：
   签名必须在压缩之后做 —— UPX 会改写 PE 布局，先签名会被破坏。
@@ -1058,6 +1416,74 @@ mod tests {
 
     /// 测试用的假哈希（**不是**任何真实产物的指纹，仅为断言可读性）。
     const DEMO_SHA256: &str = "d127996c76615e431be810e9c8d2910dbe3dd400600c5c0c50276fc5a17a9705";
+
+    #[test]
+    fn default_command_is_build() {
+        let o = Options::parse(std::iter::empty()).unwrap().unwrap();
+        assert!(o.mode == Mode::Build);
+        assert!(!o.no_deps);
+        assert!(o.vcpkg_root.is_none());
+    }
+
+    #[test]
+    fn doctor_and_deps_are_subcommands() {
+        let args: Vec<String> = ["doctor"].iter().map(|s| s.to_string()).collect();
+        assert!(Options::parse(args.into_iter()).unwrap().unwrap().mode == Mode::Doctor);
+
+        let args: Vec<String> = ["deps"].iter().map(|s| s.to_string()).collect();
+        assert!(Options::parse(args.into_iter()).unwrap().unwrap().mode == Mode::Deps);
+
+        // build / release 与缺省等价，保持向后兼容
+        let args: Vec<String> = ["build", "--no-upx"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = Options::parse(args.into_iter()).unwrap().unwrap();
+        assert!(o.mode == Mode::Build);
+        assert!(o.no_upx);
+    }
+
+    #[test]
+    fn vcpkg_options_accept_both_forms() {
+        let args: Vec<String> = ["--vcpkg-root", "D:/vcpkg", "--vcpkg-commit", "abc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = Options::parse(args.into_iter()).unwrap().unwrap();
+        assert_eq!(o.vcpkg_root.as_deref(), Some("D:/vcpkg"));
+        assert_eq!(o.vcpkg_commit.as_deref(), Some("abc"));
+
+        let args: Vec<String> = ["--vcpkg-root=C:/v", "--no-deps"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = Options::parse(args.into_iter()).unwrap().unwrap();
+        assert_eq!(o.vcpkg_root.as_deref(), Some("C:/v"));
+        assert!(o.no_deps);
+    }
+
+    #[test]
+    fn utc_formatting_matches_known_instants() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        // 1700000000 = 2023-11-14T22:13:20Z
+        assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        // 闰日：2000-02-29T00:00:00Z
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn civil_from_days_rounds_through_month_boundaries() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn opt_or_dash_never_prints_empty() {
+        assert_eq!(opt_or_dash(None), "-");
+        assert_eq!(opt_or_dash(Some("  ".to_string())), "-");
+        assert_eq!(opt_or_dash(Some(" v ".to_string())), "v");
+    }
 
     #[test]
     fn pe_header_must_start_with_mz() {

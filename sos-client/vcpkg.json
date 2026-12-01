@@ -1,0 +1,28 @@
+{
+  "name": "rustdesk-sos",
+  "version-string": "1.4.9",
+  "description": "RustDesk SOS 受控端的 Windows 构建期静态依赖（运行期不需要目标机装任何东西）",
+  "dependencies": [
+    "aom",
+    "libvpx",
+    "libyuv",
+    "opus",
+    {
+      "name": "ffmpeg",
+      "features": [
+        "amf",
+        "nvcodec",
+        "qsv"
+      ]
+    }
+  ],
+  "vcpkg-configuration": {
+    "default-registry": {
+      "kind": "builtin",
+      "baseline": "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+    },
+    "overlay-ports": [
+      "./vcpkg"
+    ]
+  }
+}

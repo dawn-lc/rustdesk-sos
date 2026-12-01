@@ -1,0 +1,11 @@
+# 固定构建用的 Rust 版本 —— 这里是**唯一**的版本来源，CI 与全新机器都读它。
+#
+# 为什么固定：换机器复现同一份产物，编译器版本必须在两边一致（优化/LTO 行为随版本变）。
+# 为什么不用 CI 里的 env 再写一遍：同一份 pin 写两处必然漂移（上游 build.py 对 libdrmtap
+# 的注释也是这个理由）。需要升级时只改这一行的 channel，然后重新跑一遍实机验证。
+#
+# rustup 会自动下载这里指定的工具链（首次约 200MB）；没有 rustup 的机器先装 rustup。
+[toolchain]
+channel = "1.96.1"
+profile = "minimal"
+targets = ["x86_64-pc-windows-msvc"]

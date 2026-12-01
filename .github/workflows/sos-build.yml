@@ -1,0 +1,158 @@
+# RustDesk SOS 精简受控端（Windows x64 单文件）的 CI 构建。
+#
+# 为什么构建逻辑在 cargo xtask 而不在本文件里：同一套流程既要能在 CI 跑，也要能在
+# 一台刚装好的普通 Windows 上跑，所以唯一实现在 sos-client/xtask（零依赖 Rust，经
+# sos-client/.cargo/config.toml 的 [alias] 暴露；别名只在 sos-client 目录内有效，故
+# 下面每个跑它的步骤都带 working-directory: sos-client）。本文件只准备环境（工具链 /
+# LLVM / 缓存）并上传产物，不复制编译、压缩、校验逻辑 —— 两边不会漂移，也无需在这里
+# 写 PowerShell。
+#
+# 静态依赖由 xtask 按 sos-client/vcpkg.json 的 baseline 自动准备：没有 vcpkg 就克隆到
+# sos-client/.sos-build/vcpkg 并 bootstrap，再按 manifest 装 x64-windows-static。所以
+# 本文件里没有 vcpkg 提交号 —— vcpkg.json 的 baseline 是唯一版本来源（Rust 版本同理，
+# 只有 sos-client/rust-toolchain.toml 一处）。
+#
+# 首次运行慢：FFmpeg（含 amf/nvcodec/qsv）要从源码编，约 30-40 分钟。之后靠两级缓存：
+#   - actions/cache：.sos-build/vcpkg 的 installed/ + downloads/
+#   - Swatinem/rust-cache：sos-client/target
+#
+# 不跑测试：采集 / 编码类测试需要真实桌面与 GPU，CI 上必然空转或跳过，没有意义。
+
+name: "Build RustDesk SOS (Windows x64)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      no_upx:
+        description: "跳过 UPX 压缩（交付未压缩版本）"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - sos
+    paths:
+      - "sos-client/**"
+      - ".github/workflows/sos-build.yml"
+  pull_request:
+    paths:
+      - "sos-client/**"
+      - ".github/workflows/sos-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  # 同一分支 / PR 上新的运行取消旧的：中间提交的产物没人要，还白占一条 FFmpeg 构建。
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # LLVM/libclang 的版本来源；Rust 版本**不在这里**（见 sos-client/rust-toolchain.toml）。
+  LLVM_VERSION: "21.1.7"
+  # 让 vcpkg 把编好的包缓存到 GitHub Actions cache（x-gha provider），
+  # 配合下面导出 ACTIONS_CACHE_URL / ACTIONS_RUNTIME_TOKEN 的那一步。
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  # windows-2022 镜像自带 C:\vcpkg 并把 VCPKG_ROOT 指向它。置空让 xtask 用工作区内那份
+  # sos-client/.sos-build/vcpkg —— 它可被 actions/cache 缓存，版本由 vcpkg.json 的 baseline
+  # 决定，而不是镜像里那份（镜像升级会悄悄换依赖）。
+  # xtask 对 VCPKG_ROOT 只在**非空**时才采用（空串等同未设置），所以这里显式给空值，
+  # 而不是删掉这一行（删掉就会漏出镜像里的值）。
+  VCPKG_ROOT: ""
+
+jobs:
+  build:
+    name: windows-x64
+    runs-on: windows-2022
+    # 首次要编 FFmpeg（30-40 分钟）再链接，留足余量；构建那一步另有 90 分钟上限。
+    timeout-minutes: 120
+    # Windows runner 的默认 shell 是 PowerShell。下面每个 run 步骤都显式 shell: bash，
+    # 本工作流不含任何 PowerShell。
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        # x-gha 二进制缓存 provider 靠这两个变量访问 Actions cache。
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # sos-client 依赖仓库根的 rustdesk crate，libs/hbb_common 又是子模块。
+          submodules: recursive
+
+      - name: Install Rust toolchain pinned by rust-toolchain.toml
+        # 不带工具链名：rustup 读 sos-client/rust-toolchain.toml 装那一份（本文件不写版本号）。
+        # 不用 `rustup show active-toolchain` 代替安装 —— 工具链还没装时它直接报
+        # "toolchain ... is not installed" 并退出 1（实测），只会显示、不会安装。
+        # 装完再 show 一次，让日志里留下这次构建实际用的工具链。
+        shell: bash
+        working-directory: sos-client
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Install LLVM (libclang for bindgen)
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          # sos-client 是被根 workspace exclude 的独立项目，target 就在它下面。
+          workspaces: "sos-client -> target"
+
+      - name: Cache vcpkg static dependencies
+        # v4 而不是仓库里其它工作流用的 v3：旧版 cache action 走的是已被 GitHub 下线的
+        # v1 缓存服务；新工作流没有历史包袱，直接用当前受支持的版本。
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          # 只缓存已装树与下载缓存；vcpkg 检出本身由 xtask 按 baseline 重建（几秒钟），
+          # 不值得占缓存额度。
+          #
+          # 刻意不配 restore-keys：xtask 判断静态依赖是否就绪只看 .lib 在不在，一旦命中
+          # 一份**旧依赖版本**的 installed 树，它会认为依赖已就绪而跳过 vcpkg install，
+          # 产物就用到与 vcpkg.json 不一致的库 —— 那正好毁掉「可复现」。所以只认精确 key：
+          # vcpkg.json 或 overlay port 一改就是全新 key，走一次冷装；平时命中精确 key 就是
+          # 秒级恢复。重编 FFmpeg 的开销由上面的 VCPKG_BINARY_SOURCES（x-gha 二进制缓存）
+          # 兜底，不需要靠 restore-keys 省时间。
+          path: |
+            sos-client/.sos-build/vcpkg/installed
+            sos-client/.sos-build/vcpkg/downloads
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('sos-client/vcpkg.json', 'sos-client/vcpkg/**') }}
+
+      - name: Build (cargo xtask — deps + build + UPX + BUILD-INFO)
+        # 别名只在 sos-client 目录内有效，必须先 cd 进去（这里用 working-directory）。
+        # 产物：dist/rustdesk-sos.exe（UPX 压缩）+ dist/BUILD-INFO.txt（复现凭据）。
+        shell: bash
+        working-directory: sos-client
+        timeout-minutes: 90
+        # workflow_dispatch 勾了 no_upx 才加 --no-upx；其它触发方式下 inputs.no_upx 为 null，
+        # 求值成空串，所以按字符串 = "true" 判断。
+        run: |
+          if [ "${{ inputs.no_upx }}" = "true" ]; then
+            cargo xtask --no-upx
+          else
+            cargo xtask
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-sos-windows-x64
+          # 整个 dist/：压缩后的 exe + BUILD-INFO.txt（sha256 / rustc / vcpkg / UPX 等）。
+          path: sos-client/dist/
+          if-no-files-found: error
+
+      - name: Publish BUILD-INFO.txt to job summary
+        shell: bash
+        run: |
+          {
+            echo "## RustDesk SOS build info"
+            echo ""
+            echo '```text'
+            cat sos-client/dist/BUILD-INFO.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

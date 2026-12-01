@@ -38,18 +38,24 @@ RustDesk 的裁剪版**受控端**（被控方）。仅支持 Windows，单一�
 | [`AGENTS.md`](AGENTS.md) | 改代码前必读：硬约束、目录/模块地图、构建发布、上游依赖、架构要点、日志字段、测试与提交规范 |
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的实测结论，按主题分节（采集 / 编码 / 码率 / QoS / 锁屏 UAC / 弹窗 / CPU …） |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 已知限制：刻意留下的行为与系统级限制，**不要当 bug 修** |
+| [`docs/BUILD.md`](docs/BUILD.md) | 可复现构建：全新 Windows 前置、`cargo xtask doctor` / `deps` / 参数、vcpkg baseline、CI、故障排查 |
 
 ---
 ## 构建
 
-需要 vcpkg 提供静态 `libvpx`（`VCPKG_ROOT` 指向 vcpkg 安装目录）。
+可复现构建只依赖两个清单文件：`vcpkg.json`（静态依赖 + 固定 baseline）与
+`rust-toolchain.toml`（Rust 版本）。静态依赖由 `cargo xtask` 自己按 baseline 准备，
+**不需要手动装 vcpkg**。
 
 ```powershell
 cd sos-client
 
-# 发布构建：cargo build --release + 复制到 dist + UPX 压缩 + 校验（推荐）
-cargo xtask
+cargo xtask doctor   # 环境自检：rustc / MSVC / Windows SDK / libclang / git / vcpkg / 静态库
+cargo xtask          # 完整构建：依赖 → cargo build --release → dist → UPX → 校验 → BUILD-INFO.txt
 ```
+
+全新机器的一次性前置（winget 命令）、三条命令的完整说明、离线 / 内网 / CI 的差异与
+故障排查表，见 [`docs/BUILD.md`](docs/BUILD.md)。
 
 产物有两个，用途不同：
 
@@ -99,6 +105,8 @@ cargo xtask
 只想出纯软件编码的版本（不需要 FFmpeg 静态库、体积回到 13.6 MB）：
 
 ```powershell
+cargo xtask -- --no-default-features   # 还是完整流程，只是不链接 FFmpeg
+# 或直接
 cargo build --release --no-default-features
 ```
 
@@ -106,15 +114,11 @@ cargo build --release --no-default-features
 下的 `avcodec`/`avutil`/`avformat` 等以静态库形式链接），所以：
 
 - **目标机器不需要安装 FFmpeg**，产物里也没有 ffmpeg 的 DLL 依赖；
-- 但**构建机器**上要先装好那份静态库，命令如下（一次即可，装进
-  `$VCPKG_ROOT/installed`，正是 `hwcodec/build.rs` 写死的路径）：
-
-  ```powershell
-  # 从没有 vcpkg.json 的目录执行（否则会进 manifest 模式，忽略 --classic）
-  cd $env:VCPKG_ROOT
-  .\vcpkg.exe install "ffmpeg[amf,nvcodec,qsv]:x64-windows-static" `
-      --overlay-ports="<repo>\sos-client\vcpkg" --classic
-  ```
+- 但**构建机器**上要先有那份静态库。不用手动装：`cargo xtask` 会按
+  `sos-client/vcpkg.json`（manifest 模式 + 固定 baseline）装到
+  `$VCPKG_ROOT\installed\x64-windows-static` —— 正是 `hwcodec/build.rs` 写死的路径。
+  只想装依赖不编译：`cargo xtask deps`；用现成的 vcpkg 树：`--vcpkg-root <PATH>`；
+  自己管 vcpkg：`--no-deps`。清单与取舍见 [`docs/BUILD.md`](docs/BUILD.md)。
 
   overlay 目录里有两个端口：
 
@@ -180,8 +184,8 @@ cargo build --release --no-default-features
 
 ### 为什么不直接 `cargo build --release`
 
-直接构建也能用，但产物是未压缩的 13.57 MB。`cargo xtask` 额外做三件事：
-编译 → 复制到 `dist\` → 压缩并校验。
+直接构建也能用，但产物是未压缩的 13.57 MB。`cargo xtask` 额外做四件事：
+准备静态依赖 → 编译 → 复制到 `dist\` → 压缩、校验并写 `BUILD-INFO.txt`。
 
 **压缩的是副本，不是 `target\release` 里的原件。** 这一点很关键：cargo 用产物
 mtime 判断是否需要重新链接，如果原地改写产物，每次 `cargo build` 都会重新
@@ -194,12 +198,19 @@ cargo 别名调用。
 ### 参数
 
 ```powershell
-cargo xtask                              # 默认：best + lzma，输出到 dist\
+cargo xtask                              # 默认：准备静态依赖 + best + lzma，输出到 dist\
+cargo xtask doctor                       # 只做环境自检（不下载 / 不安装 / 不编译）
+cargo xtask deps                         # 只准备 vcpkg 静态依赖（幂等；首次编 FFmpeg 约 30-40 分钟）
+cargo xtask --no-deps                    # 跳过依赖准备（自己管 vcpkg）
+cargo xtask deps --force                 # 已有静态库也按 vcpkg.json 强制同步
+cargo xtask --vcpkg-root D:\vcpkg        # 用现成的 vcpkg 检出
+cargo xtask --vcpkg-commit <SHA>         # 覆盖 vcpkg.json 里的 baseline
 cargo xtask --no-upx                     # 只复制不压缩
 cargo xtask --out-dir out                # 换个输出目录
 cargo xtask --level fast                 # 压缩等级 best|normal|fast
 cargo xtask --no-lzma                    # 不用 LZMA（体积略大、解压稍快）
 cargo xtask --upx-path C:\upx\upx.exe    # 指定 upx.exe
+cargo xtask -- --no-default-features     # 纯软件编码版（不链接 FFmpeg）
 cargo xtask -- --offline                 # `--` 之后的参数原样透传给 cargo build
 cargo xtask --help                       # 完整帮助
 ```
