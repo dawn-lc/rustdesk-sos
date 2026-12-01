@@ -627,13 +627,29 @@ fn install_packages(project_root: &Path, vcpkg_root: &Path) -> Result<(), String
             project_root.join("vcpkg.json").display()
         ));
     }
+    if !project_root.join("vcpkg-triplets").join("x64-windows-static.cmake").is_file() {
+        return Err(format!(
+            "找不到 {}（只编 Release 的三元组覆盖文件）",
+            project_root
+                .join("vcpkg-triplets")
+                .join("x64-windows-static.cmake")
+                .display()
+        ));
+    }
     let install_root = vcpkg_root.join("installed");
     println!("vcpkg install（manifest 模式，triplet={VCPKG_TRIPLET}）");
 
+    // 用本地 overlay 三元组覆盖同名内置三元组：只编 Release。
+    // 内置的 x64-windows-static 会把每个包编两遍（Release + Debug），而我们只链接
+    // installed/<triplet>/lib 里的 release 库，debug 那套永远用不到 —— 实测 FFmpeg
+    // 一家 release 9 分钟 + debug 11.5 分钟。三元组名字必须保持一致，因为
+    // hwcodec / scrap 的 build.rs 把 installed/<arch>-windows-static 写死了。
+    let triplets = project_root.join("vcpkg-triplets");
     let triplet_arg = format!("--triplet={VCPKG_TRIPLET}");
+    let triplets_arg = format!("--overlay-triplets={}", triplets.display());
     let root_arg = format!("--x-install-root={}", install_root.display());
     let status = Command::new(&exe)
-        .args(["install", &triplet_arg, &root_arg])
+        .args(["install", &triplet_arg, &triplets_arg, &root_arg])
         .current_dir(project_root)
         .env("VCPKG_ROOT", vcpkg_root)
         .stdin(Stdio::null())

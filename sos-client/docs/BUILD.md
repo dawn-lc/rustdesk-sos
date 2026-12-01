@@ -90,6 +90,12 @@ vcpkg 相关的三个开关，按场景选一个：
 | 自己管 vcpkg / 已装好 | `cargo xtask --no-deps`（跳过安装，但仍只读探测环境并写进 BUILD-INFO） |
 | 已有一份树、想强制对齐清单 | `cargo xtask deps --force`（静态库齐了也照 `vcpkg.json` 同步；已一致时是空操作） |
 
+**只编 Release**：`vcpkg-triplets/x64-windows-static.cmake` 用同名 overlay 三元组覆盖内置的
+`x64-windows-static`，设 `VCPKG_BUILD_TYPE release`。内置三元组会把每个包**编两遍**
+（Release + Debug），而我们只链接 `installed/<triplet>/lib` 的 release 库 —— 实测 FFmpeg
+一家 release 9 分钟 + debug 11.5 分钟，libvpx 同样各编一遍。名字必须与内置三元组一致，
+因为 `hwcodec` / `scrap` 的 `build.rs` 把 `installed/<arch>-windows-static` 写死了。
+
 **FFmpeg 只编要用的组件**：`vcpkg.json` 里 ffmpeg 关掉了默认特性，只留 `avcodec` /
 `avformat` / `swresample` 与三种硬件编码器（amf / nvcodec / qsv）。`hwcodec` 的 C++ 与
 Rust 侧都没有用到 `swscale` / `avfilter` / `avdevice`，编它们纯属浪费 —— 实测冷构建里
