@@ -131,7 +131,9 @@ jobs:
           path: |
             sos-client/.sos-build/vcpkg/installed
             sos-client/.sos-build/vcpkg/downloads
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('sos-client/vcpkg.json', 'sos-client/vcpkg/**') }}
+          # key 必须覆盖所有会改变已装库的东西：清单、overlay 端口、以及 overlay 三元组
+          # （三元组内容进 vcpkg 的 ABI 哈希，漏掉它就会命中一份用别的编法装出来的树）。
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('sos-client/vcpkg.json', 'sos-client/vcpkg/**', 'sos-client/vcpkg-triplets/**') }}
 
       - name: Build (cargo xtask — deps + build + UPX + BUILD-INFO)
         # 别名只在 sos-client 目录内有效，必须先 cd 进去（这里用 working-directory）。
