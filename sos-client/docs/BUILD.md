@@ -148,6 +148,14 @@ PowerShell**，也不复制编译 / 压缩 / 校验逻辑。
 - 产物 `sos-client/dist/` 作为 artifact `rustdesk-sos-windows-x64` 上传（exe +
   `BUILD-INFO.txt`），`BUILD-INFO.txt` 同时贴进 job summary。
 
+**Nightly 发布**：每次 **push 到 `sos`** 都会构建并发一个**新版本**的 Nightly
+release（tag 形如 `nightly-YYYYMMDD-<短提交>`，标记为 pre-release，附
+`rustdesk-sos-windows-x64.exe` 与 `BUILD-INFO.txt`）。PR **只编译不发布**；手动
+`workflow_dispatch` 默认也不发布，需要时勾 `publish_nightly`。发布 job 与构建 job 分开：
+构建 job 只要 `contents: read`，写权限只在发布 job 内。只用 `gh` CLI，不引第三方 release
+action。仓库里只保留最近 `KEEP_NIGHTLIES`（默认 30）个 Nightly，更旧的连同 tag 自动删除；
+正式发布（非 `nightly-` 前缀）永不被清理。
+
 **首次为什么慢**：缓存是空的，其中 **30-40 分钟用于编 FFmpeg 依赖**（含 AMF/NVENC/QSV 特性）
 + libvpx/aom/libyuv/opus。**首次整体运行更久**：依赖之外还要从源码编整个 librustdesk（含
 WebRTC 等），所以工作流给构建步骤 90 分钟上限、job 120 分钟。之后 `installed` 与 `target`

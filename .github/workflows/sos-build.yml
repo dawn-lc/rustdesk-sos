@@ -17,6 +17,10 @@
 #   - Swatinem/rust-cache：sos-client/target
 #
 # 不跑测试：采集 / 编码类测试需要真实桌面与 GPU，CI 上必然空转或跳过，没有意义。
+#
+# 发布：**只在推送变更时**（push 到 sos）把产物发成滚动 Nightly release（tag nightly，
+# 预发布）。PR 只编译不发；workflow_dispatch 默认也不发，需要时勾 publish_nightly。
+# 发布 job 与构建 job 分离：构建 job 只要 contents: read，写入权限仅发布 job 持有。
 
 name: "Build RustDesk SOS (Windows x64)"
 
@@ -25,6 +29,10 @@ on:
     inputs:
       no_upx:
         description: "跳过 UPX 压缩（交付未压缩版本）"
+        type: boolean
+        default: false
+      publish_nightly:
+        description: "手动触发时也发布 Nightly（平时只有 push 才发）"
         type: boolean
         default: false
   push:
@@ -168,3 +176,85 @@ jobs:
             cat sos-client/dist/BUILD-INFO.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # 每次推送都发一个**新版本**的 Nightly（不复用、不覆盖旧 tag），并清理过旧版本。
+  # 与 build 分 job：构建 job 只要读权限，写权限只在这一段有效。
+  publish-nightly:
+    name: publish-nightly
+    needs: build
+    runs-on: ubuntu-latest
+    # push 才自动发布；PR 永不发布（否则任何未合并的 PR 都能发版）。
+    # 手动 dispatch 需要显式勾 publish_nightly。
+    if: ${{ github.event_name == 'push' || inputs.publish_nightly == true }}
+    permissions:
+      contents: write
+    env:
+      # 只保留最近这么多个 Nightly release，更旧的连同 tag 一起删掉。
+      KEEP_NIGHTLIES: '30'
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustdesk-sos-windows-x64
+          path: dist
+
+      - name: Publish nightly release
+        # 全程 bash + gh CLI：不引第三方 release action，也没有 PowerShell。
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # upload-artifact 对 `path: sos-client/dist/` 保存的是目录**内容**，下载到 dist/ 后
+          # 就是 dist/rustdesk-sos.exe；这里对「多套了一层 dist」的布局也容错，避免哪天
+          # 上传语义变了整条发布链静默失败。
+          if [ -f "dist/dist/rustdesk-sos.exe" ]; then mv dist/dist/* dist/ && rmdir dist/dist; fi
+          test -f dist/rustdesk-sos.exe || { echo "产物缺失，artifact 布局变了？"; ls -R dist; exit 1; }
+
+          # 资产名带平台，下载的人一眼知道是什么；BUILD-INFO 保留原名。
+          mv dist/rustdesk-sos.exe dist/rustdesk-sos-windows-x64.exe
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          DATE=$(date -u +%Y%m%d)
+          # tag 带日期与提交前缀：每次改动一个新版本，同时能按时间排序。
+          TAG="nightly-${DATE}-${SHORT_SHA}"
+          # 同一提交被重跑时 tag 会撞车：再挂上 run number 保证唯一。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="${TAG}-r${GITHUB_RUN_NUMBER}"
+          fi
+
+          # 发布说明直接贴 BUILD-INFO.txt —— 那份文件就是这次产物的复现凭据。
+          {
+            echo "由 GitHub Actions 在推送后自动构建，**不是正式发布**。"
+            echo ""
+            echo "- 提交：\`${GITHUB_SHA}\`"
+            echo "- 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- 运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo '```text'
+            cat dist/BUILD-INFO.txt
+            echo '```'
+          } > NOTES.md
+
+          # --target 让 gh 在这个提交上新建 tag：不需要 checkout，也不动任何已有 tag。
+          gh release create "$TAG" \
+            --target "${GITHUB_SHA}" \
+            --title "Nightly ${DATE} (${SHORT_SHA})" \
+            --prerelease \
+            --notes-file NOTES.md \
+            dist/rustdesk-sos-windows-x64.exe \
+            dist/BUILD-INFO.txt
+
+          echo "已发布：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+
+          # 清理过旧版本：只动 nightly-* 前缀，正式发布不受影响。
+          # jq 只做「过滤 + 按时间倒序」，截断交给 tail —— 把 KEEP_NIGHTLIES 塞进 jq
+          # 下标会拼成 .['2':] 这种字符串切片，jq 会报 Cannot index array with string。
+          STALE=$(gh release list --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("nightly-"))] | sort_by(.createdAt) | reverse | .[].tagName' \
+            | tail -n +$(( KEEP_NIGHTLIES + 1 )) || true)
+          for t in $STALE; do
+            echo "删除过旧 Nightly：$t"
+            gh release delete "$t" --yes --cleanup-tag
+          done

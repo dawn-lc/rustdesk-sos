@@ -54,6 +54,9 @@ cargo xtask doctor   # 环境自检：rustc / MSVC / Windows SDK / libclang / gi
 cargo xtask          # 完整构建：依赖 → cargo build --release → dist → UPX → 校验 → BUILD-INFO.txt
 ```
 
+每次 push 到 `sos` 分支，CI 会自动构建并把产物发成一个新的 Nightly
+release（详见 [`docs/BUILD.md`](docs/BUILD.md)「CI」一节）。
+
 全新机器的一次性前置（winget 命令）、三条命令的完整说明、离线 / 内网 / CI 的差异与
 故障排查表，见 [`docs/BUILD.md`](docs/BUILD.md)。
 
