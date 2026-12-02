@@ -283,6 +283,10 @@ pub struct Env {
     pub baseline: Option<String>,
     pub missing_libs: Vec<String>,
     pub hwcodec: bool,
+    /// 源码仓库（sos-client 的上一级）的提交 / 分支 / 是否有未提交改动
+    pub git_sha: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_dirty: Option<bool>,
 }
 
 impl Env {
@@ -425,10 +429,24 @@ pub fn detect(project_root: &Path, opts: &Options) -> Env {
         .iter()
         .any(|a| a == "--no-default-features");
     let exe = vcpkg_root.join("vcpkg.exe");
-    let commit = git_output(&vcpkg_root, &["rev-parse", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    // 只在 <root> 自己就是仓库时取提交：缓存命中时这里只有 installed/ + downloads/，
+    // 没有 .git，`git -C` 会沿目录往上找到外层源码仓库，把那个提交当成 vcpkg 提交。
+    let commit = if vcpkg_root.join(".git").is_dir() {
+        let toplevel = git_output(&vcpkg_root, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .map(|s| s.trim().replace('\\', "/").to_lowercase());
+        let expected = vcpkg_root.display().to_string().replace('\\', "/").to_lowercase();
+        if toplevel.as_deref() == Some(expected.trim_end_matches('/')) {
+            git_output(&vcpkg_root, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let version = if exe.is_file() {
         first_line(&exe, &["version"])
     } else {
@@ -445,6 +463,20 @@ pub fn detect(project_root: &Path, opts: &Options) -> Env {
         vcpkg_version: version,
         baseline: read_baseline(project_root),
         missing_libs: missing_libs(&vcpkg_root, hwcodec),
+        git_sha: project_root
+            .parent()
+            .and_then(|repo| git_output(repo, &["rev-parse", "HEAD"]).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        git_branch: project_root
+            .parent()
+            .and_then(|repo| git_output(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        git_dirty: project_root
+            .parent()
+            .and_then(|repo| git_output(repo, &["status", "--porcelain"]).ok())
+            .map(|s| !s.trim().is_empty()),
         vcpkg_root,
         hwcodec,
     }
@@ -693,38 +725,52 @@ fn install_packages(project_root: &Path, vcpkg_root: &Path) -> Result<(), String
 }
 
 /// 本次构建实际用到的依赖版本（写进 BUILD-INFO.txt，便于复现同一份产物）。
-pub fn package_list(project_root: &Path, vcpkg_root: &Path) -> Vec<String> {
-    let exe = vcpkg_root.join("vcpkg.exe");
-    if !exe.is_file() {
+///
+/// 直接读 `<installed>/vcpkg/status`，不依赖 `vcpkg.exe`：CI 命中缓存时只有已装树、
+/// 没有 vcpkg 检出，靠 `vcpkg list` 会得到空结果。这份文件由 vcpkg 自己维护，
+/// 每装一个包写一段 `Package/Version/Architecture/Feature/Status`。
+pub fn package_list(vcpkg_root: &Path) -> Vec<String> {
+    let status = vcpkg_root.join("installed").join("vcpkg").join("status");
+    let Ok(text) = fs::read_to_string(&status) else {
         return Vec::new();
-    }
-    let root_arg = format!("--x-install-root={}", vcpkg_root.join("installed").display());
-    let output = Command::new(&exe)
-        .args(["list", &root_arg])
-        .current_dir(project_root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let text = match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
-        _ => return Vec::new(),
     };
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.contains(&format!(":{VCPKG_TRIPLET}")))
-        .filter(|l| {
-            // 形如 "aom:x64-windows-static   3.12.1   AV1 codec library"：
-            // 第一个字段带 triplet 后缀，取包名要先按 ':' 切。
-            let name = l.split(':').next().unwrap_or("").trim();
-            ["aom", "libvpx", "libyuv", "opus", "ffmpeg", "mfx-dispatch", "amd-amf"].contains(&name)
-        })
-        // vcpkg 的输出按列对齐（包名/版本/描述之间一大段空格），写进 BUILD-INFO 前压成
-        // 单空格；README 风格上也不希望出现几十个空格的长行。
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
-    lines.sort();
-    lines
+
+    let mut out: Vec<String> = Vec::new();
+    let mut package = String::new();
+    let mut version = String::new();
+    let mut architecture = String::new();
+    let mut is_feature = false;
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            // feature 条目也有 Package 行，但它们不是独立安装的包，跳过。
+            if !package.is_empty()
+                && !is_feature
+                && architecture == VCPKG_TRIPLET
+                && !version.is_empty()
+            {
+                out.push(format!("{package} {version}"));
+            }
+            package.clear();
+            version.clear();
+            architecture.clear();
+            is_feature = false;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("package: ") {
+            package = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Package: ") {
+            package = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Version: ") {
+            version = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Architecture: ") {
+            architecture = v.trim().to_string();
+        } else if line.starts_with("Feature: ") {
+            is_feature = true;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

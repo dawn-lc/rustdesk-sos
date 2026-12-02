@@ -995,104 +995,112 @@ fn upx_version(upx: &Path) -> Option<String> {
 fn write_build_info(
     out_dir: &Path,
     artifact: &Path,
-    root: &Path,
+    _root: &Path,
     opts: &Options,
     env: &deps::Env,
     upx: Option<(&Path, Option<String>)>,
 ) -> Result<PathBuf, String> {
     let mut lines: Vec<String> = Vec::new();
-    lines.push("rustdesk-sos 构建信息".to_string());
-    lines.push("换机器复现同一份产物时对照这里的版本；UPX 版本按项目策略不固定。".to_string());
-    lines.push(String::new());
-    lines.push(format!("构建时间(UTC)   : {}", utc_now()));
+    let size = file_len(artifact)?;
+    let sha = sha256_of(artifact).ok();
+
+    // release 说明直接用这份文件（见 .github/workflows/sos-build.yml 的发布 job）：
+    // 排版以「在 GitHub 上看着不别扭」为准 —— 顶部摘要、表格、长短行都在 80 列内。
     lines.push(format!(
-        "构建参数        : {}",
+        "**Windows x64 · {} · {}**",
+        fmt_size(size),
+        hyphen_if_empty(env.git_sha.as_deref().map(short_sha))
+    ));
+    lines.push(String::new());
+    lines.push(String::new());
+    lines.push("| 项 | 值 |".to_string());
+    lines.push("| --- | --- |".to_string());
+    lines.push(format!(
+        "| 提交 | `{}` |",
+        hyphen_if_empty(env.git_sha.as_deref().map(short_sha))
+    ));
+    lines.push(format!("| 分支 | {} |", opt_or_dash(env.git_branch.clone())));
+    lines.push(format!(
+        "| 工作区 | {} |",
+        match env.git_dirty {
+            Some(true) => "有未提交改动",
+            Some(false) => "干净",
+            None => "未知",
+        }
+    ));
+    lines.push(format!("| 大小 | {} |", fmt_size(size)));
+    if let Some(sha) = &sha {
+        lines.push(format!("| sha256 | `{sha}` |"));
+    }
+    lines.push(format!(
+        "| 构建 | {} |",
         if opts.cargo_args.is_empty() {
-            "默认（hwcodec 硬件编码开启）".to_string()
+            "默认（硬件编码开启）".to_string()
         } else {
             opts.cargo_args.join(" ")
         }
     ));
-
-    if let Some(repo) = root.parent() {
-        let commit = git_capture(repo, &["rev-parse", "HEAD"]);
-        let branch = git_capture(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
-        let status = git_capture(repo, &["status", "--porcelain"]);
-        lines.push(format!("git 提交        : {}", opt_or_dash(commit)));
-        lines.push(format!("git 分支        : {}", opt_or_dash(branch)));
-        lines.push(format!(
-            "git 工作区      : {}",
-            match status {
-                Some(text) if text.trim().is_empty() => "干净".to_string(),
-                Some(_) => "有未提交改动".to_string(),
-                None => "未知（git 不可用）".to_string(),
-            }
-        ));
-    }
-
-    // -Vv 是多行的：第一行给标签，其余行缩进对齐（"binary: rustc" 是噪音，跳过）
-    if let Some(text) = capture("rustc", &["-Vv"]) {
-        let details: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("binary:"))
-            .take(3)
-            .collect();
-        for (i, line) in details.iter().enumerate() {
-            let label = if i == 0 {
-                "rustc           :"
-            } else {
-                "                  "
-            };
-            lines.push(format!("{label} {line}"));
+    lines.push(format!("| Rust | {} |", rustc_summary()));
+    lines.push(format!("| MSVC | {} |", describe_tool(&env.msvc)));
+    lines.push(format!("| libclang | {} |", describe_tool(&env.libclang)));
+    lines.push(format!(
+        "| vcpkg | {} |",
+        match (&env.vcpkg_commit, &env.baseline) {
+            (Some(head), Some(base)) if head != base => format!("检出 {}（baseline {}）", short_sha(head), short_sha(base)),
+            (Some(head), _) => short_sha(head),
+            (None, Some(base)) => short_sha(base),
+            (None, None) => "-".to_string(),
         }
-    }
-    if let Some(text) = capture("cargo", &["--version"]) {
-        lines.push(format!("cargo           : {}", text.trim()));
-    }
-
-    lines.push(format!("MSVC            : {}", describe_tool(&env.msvc)));
-    lines.push(format!("Windows SDK     : {}", describe_path(&env.sdk_rc)));
-    lines.push(format!("libclang        : {}", describe_tool(&env.libclang)));
-    lines.push(format!("vcpkg 根        : {}", env.vcpkg_root.display()));
-    lines.push(format!("vcpkg 提交      : {}", opt_or_dash(env.vcpkg_commit.clone())));
-    lines.push(format!("vcpkg 版本      : {}", opt_or_dash(env.vcpkg_version.clone())));
-    lines.push(format!("vcpkg baseline  : {}", opt_or_dash(env.baseline.clone())));
-    let packages = deps::package_list(root, &env.vcpkg_root);
-    if packages.is_empty() {
-        lines.push("vcpkg 包        : （vcpkg list 无输出）".to_string());
+    ));
+    if let Some((path, version)) = upx {
+        let label = version.unwrap_or_else(|| file_name_of(path));
+        lines.push(format!("| UPX | {} |", label));
     } else {
-        for (i, pkg) in packages.iter().enumerate() {
-            let label = if i == 0 {
-                "vcpkg 包        :"
-            } else {
-                "                 "
-            };
-            lines.push(format!("{label} {pkg}"));
-        }
+        lines.push("| UPX | 未压缩 |".to_string());
     }
 
-    match upx {
-        Some((path, version)) => {
-            lines.push(format!("UPX             : {}", path.display()));
-            lines.push(format!("UPX 版本        : {}", opt_or_dash(version)));
-        }
-        None => lines.push("UPX             : 未压缩（--no-upx）".to_string()),
-    }
-
-    lines.push(String::new());
-    let size = file_len(artifact)?;
-    lines.push(format!("产物            : {}", artifact.display()));
-    lines.push(format!("大小            : {}（{size} 字节）", fmt_size(size)));
-    match sha256_of(artifact) {
-        Ok(sha) => lines.push(format!("sha256          : {sha}")),
-        Err(e) => lines.push(format!("sha256          : 计算失败（{e}）")),
+    let packages = deps::package_list(&env.vcpkg_root);
+    if !packages.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("依赖：{}", packages.join(" · ")));
     }
 
     let path = out_dir.join("BUILD-INFO.txt");
     std::fs::write(&path, lines.join("\r\n") + "\r\n")
         .map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     Ok(path)
+}
+
+/// 只取 `rustc 1.96.1 (31fca3adb 2026-06-26)` 里版本号那一段，别把整行塞进表格。
+fn rustc_summary() -> String {
+    let Some(text) = capture("rustc", &["-Vv"]) else {
+        return "-".to_string();
+    };
+    let first = text.lines().next().unwrap_or("").trim();
+    // "rustc 1.96.1 (31fca3adb 2026-06-26)" → "1.96.1"
+    first.split_whitespace().nth(1).unwrap_or("-").to_string()
+}
+
+/// 取文件名（UPX 版本查不到时用它兜底）。
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// 短提交（7 位）。
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn opt_or_dash(value: Option<String>) -> String {
+    let text = value.unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() {
+        "-".to_string()
+    } else {
+        text.to_string()
+    }
 }
 
 fn capture(exe: &str, args: &[&str]) -> Option<String> {
@@ -1108,27 +1116,11 @@ fn capture(exe: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn git_capture(repo: &Path, args: &[&str]) -> Option<String> {
-    let mut argv: Vec<String> = vec!["-C".to_string(), repo.display().to_string()];
-    argv.extend(args.iter().map(|s| s.to_string()));
-    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-    capture("git", &refs)
-}
-
-fn opt_or_dash(value: Option<String>) -> String {
-    let text = value.unwrap_or_default();
-    let text = text.trim();
-    if text.is_empty() {
-        "-".to_string()
-    } else {
-        text.to_string()
-    }
-}
-
-fn describe_path(value: &Option<PathBuf>) -> String {
+/// `Some` 非空则原样返回，否则给 "-"（表格里不出现空白单元格）。
+fn hyphen_if_empty(value: Option<String>) -> String {
     match value {
-        Some(p) => p.display().to_string(),
-        None => "-".to_string(),
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => "-".to_string(),
     }
 }
 
@@ -1138,43 +1130,6 @@ fn describe_tool(value: &Option<(PathBuf, Option<String>)>) -> String {
         Some((path, None)) => path.display().to_string(),
         None => "-".to_string(),
     }
-}
-
-/// 当前 UTC 时间（YYYY-MM-DDTHH:MM:SSZ）。
-///
-/// 自己算而不是引 chrono：xtask 零依赖，而这里只要一个时间戳。
-fn utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_utc(secs)
-}
-
-fn format_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
-    )
-}
-
-/// 自 1970-01-01 起的天数 → 公历年月日（Howard Hinnant 的 civil_from_days）。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 // ── 参数 ──
@@ -1462,22 +1417,6 @@ mod tests {
         let o = Options::parse(args.into_iter()).unwrap().unwrap();
         assert_eq!(o.vcpkg_root.as_deref(), Some("C:/v"));
         assert!(o.no_deps);
-    }
-
-    #[test]
-    fn utc_formatting_matches_known_instants() {
-        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
-        // 1700000000 = 2023-11-14T22:13:20Z
-        assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
-        // 闰日：2000-02-29T00:00:00Z
-        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
-    }
-
-    #[test]
-    fn civil_from_days_rounds_through_month_boundaries() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(59), (1970, 3, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
     }
 
     #[test]

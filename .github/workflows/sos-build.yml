@@ -232,17 +232,12 @@ jobs:
             TAG="${TAG}-r${GITHUB_RUN_NUMBER}"
           fi
 
-          # 发布说明直接贴 BUILD-INFO.txt —— 那份文件就是这次产物的复现凭据。
+          # 发布说明 = BUILD-INFO.txt 原文（它本身就是给人看的表格：提交、大小、sha256、
+          # 工具链、依赖版本），只在末尾补一行这次的运行记录，不再另写一段套话。
           {
-            echo "由 GitHub Actions 在推送后自动构建，**不是正式发布**。"
-            echo ""
-            echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- 构建时间（UTC）：$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "- 运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo ""
-            echo '```text'
             cat dist/BUILD-INFO.txt
-            echo '```'
+            echo ""
+            echo "构建记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > NOTES.md
 
           # --target 让 gh 在这个提交上新建 tag，不动任何已有 tag。
