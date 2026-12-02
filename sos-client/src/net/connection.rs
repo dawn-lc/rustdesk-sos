@@ -2600,7 +2600,7 @@ mod tests {
             (s, addr)
         });
         let (server_tcp, peer_addr) = listener.accept().await.unwrap();
-        let (mut peer, _) = client.await.unwrap();
+        let (peer, _) = client.await.unwrap();
         let mut stream = Stream::from(server_tcp, peer_addr);
 
         let mut attempts = 0;
