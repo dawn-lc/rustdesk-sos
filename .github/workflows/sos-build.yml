@@ -192,6 +192,14 @@ jobs:
       # 只保留最近这么多个 Nightly release，更旧的连同 tag 一起删掉。
       KEEP_NIGHTLIES: '30'
     steps:
+      - name: Checkout source code
+        # gh 自己也会调 git（要读远端与默认分支），没有工作区会报
+        # fatal: not a git repository。这里只要一个浅克隆，不取子模块。
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
       - name: Download build artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -237,7 +245,7 @@ jobs:
             echo '```'
           } > NOTES.md
 
-          # --target 让 gh 在这个提交上新建 tag：不需要 checkout，也不动任何已有 tag。
+          # --target 让 gh 在这个提交上新建 tag，不动任何已有 tag。
           gh release create "$TAG" \
             --target "${GITHUB_SHA}" \
             --title "Nightly ${DATE} (${SHORT_SHA})" \
