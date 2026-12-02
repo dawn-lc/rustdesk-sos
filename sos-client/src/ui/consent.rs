@@ -209,11 +209,15 @@ fn show(peer: PeerHint) -> Decision {
 const CLASS_NAME: &str = "RustDeskSOS_Consent";
 const WINDOW_TITLE: &str = "RustDesk SOS - 远程控制请求";
 const TIMER_ID: usize = 1;
+/// 倒计时刷新的定时器（与超时定时器分开，`WM_TIMER` 按 id 分流）。
+const TIMER_COUNTDOWN: usize = 2;
+/// 倒计时刷新间隔：一秒一跳，与「N 秒」的粒度一致。
+const COUNTDOWN_INTERVAL_MS: u32 = 1000;
 /// 客户区尺寸（96dpi 下的逻辑值）。按钮/文本按这个坐标系布局，实际像素由
 /// `scale()` 按窗口 DPI 换算；窗口外框由 `AdjustWindowRectEx` 反推，因此标题栏
 /// 高度变化不会挤坏布局。
 const CLIENT_W: i32 = 480;
-const CLIENT_H: i32 = 300;
+const CLIENT_H: i32 = 276;
 
 /// 内边距（逻辑像素）。
 const PAD: i32 = 20;
@@ -262,6 +266,9 @@ fn scale(v: i32, dpi: u32) -> i32 {
 
 struct DialogState {
     decided: Option<Decision>,
+    /// 窗口创建时刻：倒计时用它算剩余秒数，**不**另存一个终点时间
+    /// （终点由 `CONSENT_TIMEOUT` 决定，只有一个来源）。
+    started: std::time::Instant,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -282,7 +289,6 @@ pub fn info_rows(peer: &PeerHint) -> Vec<(&'static str, String)> {
     if !peer.platform.is_empty() {
         rows.push(("平台", peer.platform.clone()));
     }
-    rows.push(("来源地址", peer.addr.clone()));
     rows.push((
         "请求类型",
         if peer.file_transfer {
@@ -296,11 +302,25 @@ pub fn info_rows(peer: &PeerHint) -> Vec<(&'static str, String)> {
 }
 
 /// 底部的说明文字（纯函数，单测直接打这里）。
-pub fn compose_hint() -> String {
+///
+/// `seconds_left` 由窗口定时器每秒传进来，因此这行字是**倒计时**而不是固定 180。
+pub fn compose_hint(seconds_left: u64) -> String {
     format!(
         "点击「同意」后，对方可以查看并操作本机屏幕、键盘与鼠标。\n{} 秒内无人操作将自动拒绝。",
-        CONSENT_TIMEOUT.as_secs()
+        seconds_left
     )
+}
+
+/// 距离自动拒绝还剩多少秒（向上取整，让每个数字完整显示满一秒）。
+///
+/// 向上取整还有一个作用：刚弹出来的一瞬间是 180，而不是 179 —— 与
+
+/// `CONSENT_TIMEOUT` 在文档/日志里那个数字一致。
+fn remaining_secs(elapsed: Duration) -> u64 {
+    CONSENT_TIMEOUT
+        .saturating_sub(elapsed)
+        .as_millis()
+        .div_ceil(1000) as u64
 }
 
 /// 创建窗口、跑消息循环、返回用户决定。
@@ -371,7 +391,10 @@ unsafe fn run_dialog(peer: &PeerHint) -> ResultType<Decision> {
         None,
     )?;
 
-    let state = Box::into_raw(Box::new(DialogState { decided: None }));
+    let state = Box::into_raw(Box::new(DialogState {
+        decided: None,
+        started: std::time::Instant::now(),
+    }));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
     // 发布给 `cancel_pending`（控制端断开时用它收窗）
     CURRENT_HWND.store(hwnd.0 as isize, Ordering::Release);
@@ -408,6 +431,7 @@ unsafe fn run_dialog(peer: &PeerHint) -> ResultType<Decision> {
             CONSENT_TIMEOUT.as_millis() as u32,
             None,
         );
+        SetTimer(Some(hwnd), TIMER_COUNTDOWN, COUNTDOWN_INTERVAL_MS, None);
         pump_messages(hwnd);
         Ok(())
     });
@@ -557,7 +581,7 @@ unsafe fn populate(
         hwnd,
         hinstance,
         w!("STATIC"),
-        &compose_hint(),
+        &compose_hint(remaining_secs(Duration::ZERO)),
         (WS_CHILD | WS_VISIBLE).0,
         Some(ID_HINT),
         s(PAD),
@@ -679,7 +703,12 @@ unsafe extern "system" fn consent_window_proc(
             }
         }
         WM_TIMER => {
-            resolve(hwnd, Decision::TimedOut);
+            // 两个定时器共用这条消息：超时才收窗，倒计时那个只刷新文案。
+            if wparam.0 == TIMER_ID {
+                resolve(hwnd, Decision::TimedOut);
+            } else if wparam.0 == TIMER_COUNTDOWN {
+                refresh_countdown(hwnd);
+            }
             return LRESULT(0);
         }
         // 关窗口（标题栏 X、Alt+F4）等价于拒绝
@@ -703,12 +732,27 @@ unsafe extern "system" fn consent_window_proc(
         }
         WM_DESTROY => {
             KillTimer(Some(hwnd), TIMER_ID).ok();
+            KillTimer(Some(hwnd), TIMER_COUNTDOWN).ok();
             PostQuitMessage(0);
             return LRESULT(0);
         }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// 刷新底部倒计时文案（每秒由 `WM_TIMER` 调用）。
+///
+/// 只改文字，不做任何判定：窗口何时该关仍只由超时定时器与用户操作决定。
+unsafe fn refresh_countdown(hwnd: HWND) {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DialogState;
+    if state.is_null() {
+        return;
+    }
+    let text = wide(&compose_hint(remaining_secs((*state).started.elapsed())));
+    if let Ok(hint) = GetDlgItem(Some(hwnd), ID_HINT as i32) {
+        let _ = SetWindowTextW(hint, PCWSTR(text.as_ptr()));
+    }
 }
 
 /// 记下决定并销毁窗口（首个决定生效，后续事件忽略）
@@ -745,8 +789,17 @@ mod tests {
         let rows = info_rows(&peer());
         let flat = format!("{:?}", rows);
         assert!(flat.contains("123456789"), "{}", flat);
-        assert!(flat.contains("10.0.0.5:51234"), "{}", flat);
         assert!(flat.contains("远程桌面控制"), "{}", flat);
+    }
+
+    /// 来源地址不展示：客户端的出口 IP 对「要不要同意」没有帮助，却把本机网络
+    /// 拓扑摆在弹窗上。字段仍保留在 `PeerHint` 里（日志要用）。
+    #[test]
+    fn rows_do_not_show_the_source_address() {
+        let rows = info_rows(&peer());
+        let flat = format!("{:?}", rows);
+        assert!(!flat.contains("来源地址"), "{}", flat);
+        assert!(!flat.contains("10.0.0.5:51234"), "{}", flat);
     }
 
     #[test]
@@ -765,13 +818,22 @@ mod tests {
     }
 
     #[test]
-    fn hint_states_the_timeout() {
-        let hint = compose_hint();
-        assert!(
-            hint.contains(&format!("{} 秒", CONSENT_TIMEOUT.as_secs())),
-            "{}",
-            hint
-        );
+    fn hint_counts_down_the_remaining_seconds() {
+        let hint = compose_hint(CONSENT_TIMEOUT.as_secs());
+        assert!(hint.contains("180 秒"), "{}", hint);
+        assert!(compose_hint(7).contains("7 秒"));
+    }
+
+    /// 剩余秒数向上取整：刚弹出是 180（与 `CONSENT_TIMEOUT` 一致），
+    /// 最后一秒显示 1，超时后为 0。
+    #[test]
+    fn remaining_seconds_round_up_and_clamp_at_zero() {
+        assert_eq!(remaining_secs(Duration::ZERO), 180);
+        assert_eq!(remaining_secs(Duration::from_millis(500)), 180);
+        assert_eq!(remaining_secs(Duration::from_millis(1000)), 179);
+        assert_eq!(remaining_secs(Duration::from_millis(179_500)), 1);
+        assert_eq!(remaining_secs(CONSENT_TIMEOUT), 0);
+        assert_eq!(remaining_secs(CONSENT_TIMEOUT + Duration::from_secs(5)), 0);
     }
 
     /// 只有「同意」算放行。`Unavailable` 也不放行，但调用方会把它当成「没弹窗」
