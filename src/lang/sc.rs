@@ -532,7 +532,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Open in new window", "Aberi in una ventana noa"),
         ("Show displays as individual windows", "Mustra sos ischermos comente ventanas individuales"),
         ("Use all my displays for the remote session", "In sa sessione remota imprea totu sos ischermos"),
-        ("selinux_tip", "In custu dispositivu est abilitadu SELinux, chi diat pòdere su funtzionamentu curretu de RustDesk comente ala controllada."),
         ("Change view", "Modìfica vista"),
         ("Big tiles", "Iconas mannas"),
         ("Small tiles", "Iconas minores"),
@@ -827,5 +826,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Request approval", "Pedi s'aprovatzione"),
         ("Forever", "Pro semper"),
         ("username-login-disabled-oidc-unavailable", "S'atzessu cun su nùmene utente e sa crae est disabilitadu, e non b'at perunu mètodu de atzessu OIDC a disponimentu."),
+        ("Use DRM screen capture", ""),
+        ("drm-capture-tip", ""),
+        ("wayland-drm-tip", ""),
+        ("login-wayland-drm-tip", ""),
+        ("Keyboard mode", "Modalidade de tecladu"),
+        ("Enable Unicode input", "Abìlita s'intrada Unicode"),
+        ("unicode-input-tip", "Catura su testu Unicode imbiadu dae ainas comente KeePassXC Auto-Type. Bisòngiat sa mitza de intrada 1."),
     ].iter().cloned().collect();
 }
