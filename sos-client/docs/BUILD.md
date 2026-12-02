@@ -149,8 +149,9 @@ PowerShell**，也不复制编译 / 压缩 / 校验逻辑。
   `BUILD-INFO.txt`），`BUILD-INFO.txt` 同时贴进 job summary。
 
 **Nightly 发布**：每次 **push 到 `sos`** 都会构建并发一个**新版本**的 Nightly
-release（tag 形如 `nightly-YYYYMMDD-<短提交>`，标记为 pre-release，附
-`rustdesk-sos-windows-x64.exe` 与 `BUILD-INFO.txt`）。PR **只编译不发布**；手动
+release（tag 形如 `nightly-YYYYMMDD-<短提交>`，标记为 pre-release，资产只有
+`rustdesk-sos-windows-x64.exe`）。`BUILD-INFO.txt` 不进资产：它的内容已整份贴进发布
+说明，原文件仍在本 run 的 artifact 里。PR **只编译不发布**；手动
 `workflow_dispatch` 默认也不发布，需要时勾 `publish_nightly`。发布 job 与构建 job 分开：
 构建 job 只要 `contents: read`，写权限只在发布 job 内。只用 `gh` CLI，不引第三方 release
 action。仓库里只保留最近 `KEEP_NIGHTLIES`（默认 30）个 Nightly，更旧的连同 tag 自动删除；

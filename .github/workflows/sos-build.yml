@@ -240,14 +240,16 @@ jobs:
             echo "构建记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > NOTES.md
 
+          # 只发 exe：BUILD-INFO 的内容已经整份贴进发布说明（见上面的 NOTES.md），
+          # 再挂一份 .txt 资产只是重复，还会让资产区看着像没清干净的临时文件。
+          # 需要原文件的人可以从本次 run 的 artifact（rustdesk-sos-windows-x64）里取。
           # --target 让 gh 在这个提交上新建 tag，不动任何已有 tag。
           gh release create "$TAG" \
             --target "${GITHUB_SHA}" \
             --title "Nightly ${DATE} (${SHORT_SHA})" \
             --prerelease \
             --notes-file NOTES.md \
-            dist/rustdesk-sos-windows-x64.exe \
-            dist/BUILD-INFO.txt
+            dist/rustdesk-sos-windows-x64.exe
 
           echo "已发布：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG"
 
