@@ -301,6 +301,22 @@ rustdesk-sos.exe -m hbbs.example.com -r hbbr.example.com -k <base64-pubkey> -p m
 `--debug` 会打开大量诊断日志（信令收包、QoS 采样、分阶段耗时等），
 生产环境不要开。
 
+### 实验开关：安全桌面用 DXGI 抓屏
+
+锁屏 / UAC 期间的画面由 SYSTEM 子进程用 GDI（`BitBlt`，固定开销 7-8ms/帧）抓取。
+设环境变量 `SOS_SECURE_DXGI=1` 后，子进程会**先试自建 DXGI 采集器**：
+
+- 建得起来且 3 秒内出帧 → 这一路省掉 `BitBlt` 的 win32k 往返；
+- 建不起来或 3 秒没帧 → 自动回退 GDI（本次激活期间不再重试），最多黑 3 秒，
+  不会卡死；下次锁屏重新试一次。
+
+环境变量由主进程继承给 SYSTEM 子进程，所以只需在启动主程序前设置。判断是否生效看
+日志里这一行：`[CAP] secure-desktop DXGI probe: enabled`；探针本身会打
+`[CAP] DXGI capturer created on ...` 或 `[CAP] DXGI create failed on ...`。
+
+默认关闭：现场记录是安全桌面上 DXGI 拿不到像素（见 [`docs/PITFALLS.md`](docs/PITFALLS.md)「采集」），
+开着只是多一次探测，不改默认行为。
+
 ### 中继选择
 
 候选来源优先级：**`--relay` > 管理服务器下发 > 管理服务器端口 +1**。

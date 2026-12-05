@@ -163,6 +163,26 @@ unsafe fn signal_ready(ready_event: isize) {
     }
 }
 
+/// 安全桌面上「先试 DXGI」的宽限期：这么久都没出帧就判定不可用，回 GDI。
+///
+/// 取 3 秒的依据：DXGI 在安全桌面上若不可用，`AcquireNextFrame` 会一直超时
+/// （我们没有新帧可等），而不可能「等一会儿突然就有」。3 秒足够覆盖锁屏刚出现
+/// 时的那几帧抖动，又不至于让控制端黑屏太久。
+const DXGI_PROBE_GRACE: Duration = Duration::from_secs(3);
+
+/// 一旦 DXGI 在安全桌面上被证伪，本次激活期间不再重试，直接走 GDI。
+/// 安全桌面结束时（capture 暂停）复位，下次锁屏重新试一次。
+static FORCE_GDI: AtomicBool = AtomicBool::new(false);
+
+/// 安全桌面采集中是否允许「先试 DXGI」。
+///
+/// 默认关闭：这条路依赖「DXGI 能否在 Winlogon 桌面上出帧」，而 PITFALLS 记录的
+/// 现场结论是**拿不到像素**。默认行为因此保持为纯 GDI，不引入黑屏风险；
+/// 设 `SOS_SECURE_DXGI=1` 才会先试 DXGI（3 秒内无帧自动回退）。
+fn dxgi_on_secure_enabled() -> bool {
+    matches!(std::env::var("SOS_SECURE_DXGI").as_deref(), Ok("1") | Ok("true"))
+}
+
 /// 建立采集器。返回 `(采集器, 宽, 高)`。
 ///
 /// 返回 `Err` 仅表示「连 DC / DIB 都建不出来」（真正的资源问题）。
@@ -181,7 +201,7 @@ unsafe fn signal_ready(ready_event: isize) {
 ///
 /// 两种桌面失败得一模一样，说明不是「桌面权限」而是**整个会话当前没有
 /// 可复制的显示表面**。回退只会把重试和日志量翻倍。
-fn build_capturer() -> Result<(Box<dyn TraitCapturer>, usize, usize), String> {
+fn build_capturer() -> Result<(Box<dyn TraitCapturer>, usize, usize, bool), String> {
     // 屏幕 DC 绑定在**创建时该线程所在的桌面**上，所以必须先切桌面再建。
     if librustdesk::platform::windows::desktop_changed() {
         log::info!("[CAP] Switching capture thread to input desktop...");
@@ -192,14 +212,56 @@ fn build_capturer() -> Result<(Box<dyn TraitCapturer>, usize, usize), String> {
             crate::capture::uac::desktop_state()
         );
     }
-    let (c, w, h) = build_on_current_desktop()?;
+    let (c, w, h, is_dxgi) = build_on_current_desktop()?;
     log::info!("[CAP] Capturer built {}x{} on current desktop", w, h);
-    Ok((c, w, h))
+    Ok((c, w, h, is_dxgi))
 }
 
 /// 在当前线程所在桌面上建采集器：先试 scrap 枚举（多屏正确），
 /// 再退到不依赖枚举的 `crate::capture::gdi::primary()`（内置 BitBlt 自检）。
-fn build_on_current_desktop() -> Result<(Box<dyn TraitCapturer>, usize, usize), String> {
+/// 在当前桌面（SYSTEM 子进程通常已切到 Winlogon）用自建 DXGI 采集器建一帧。
+///
+/// 返回 `Some` 表示**已成功建起采集器**（不代表能出帧 —— 出帧与否由调用方的
+/// 宽限期看门狗判定）；`None` 表示这条桌面根本建不起来，直接回 GDI。
+fn dxgi_on_current_desktop() -> Option<(Box<dyn TraitCapturer>, usize, usize, bool)> {
+    // 只认枚举得到的主显示器名：安全桌面上 `Display::all()` 常为空，
+    // 那就没法定位 output，交给 GDI 的 `CreateDCW(L"DISPLAY")` 更可靠。
+    let displays = scrap::Display::all().ok()?;
+    let display = displays.into_iter().next()?;
+    let name = display.name();
+    let dw = display.width() as usize;
+    let dh = display.height() as usize;
+    drop(display);
+    if name.is_empty() {
+        log::info!("[CAP] DXGI probe skipped: display name unknown");
+        return None;
+    }
+    match crate::capture::dxgi::create(&name) {
+        Ok(cap) => {
+            log::info!("[CAP] DXGI capturer created on {} ({}x{})", name, dw, dh);
+            Some((Box::new(cap), dw, dh, true))
+        }
+        Err(e) => {
+            log::info!("[CAP] DXGI create failed on {}: {}", name, e);
+            None
+        }
+    }
+}
+
+fn build_on_current_desktop() -> Result<(Box<dyn TraitCapturer>, usize, usize, bool), String> {
+    // 先试 DXGI：安全桌面上它通常拿不到帧（见 PITFALLS），但若能出帧就能省掉
+    // `BitBlt` 每帧 7-8ms 的 win32k 往返。默认关闭，由 SOS_SECURE_DXGI 开启；
+    // 一旦本次激活期间被证伪（宽限期内无帧），FORCE_GDI 置位后不再重试。
+    if dxgi_on_secure_enabled() && !FORCE_GDI.load(Ordering::Relaxed) {
+        match dxgi_on_current_desktop() {
+            Some(found) => return Ok(found),
+            None => {
+                FORCE_GDI.store(true, Ordering::Relaxed);
+                log::warn!("[CAP] DXGI unavailable on this desktop, falling back to GDI");
+            }
+        }
+    }
+
     match scrap::Display::all() {
         Ok(mut displays) if !displays.is_empty() => {
             let display = displays.remove(0);
@@ -209,7 +271,7 @@ fn build_on_current_desktop() -> Result<(Box<dyn TraitCapturer>, usize, usize), 
                 Ok(mut c) => {
                     if c.set_gdi() {
                         log::info!("[CAP] Capturer ready (scrap GDI) {}x{}", dw, dh);
-                        return Ok((Box::new(c), dw, dh));
+                        return Ok((Box::new(c), dw, dh, false));
                     }
                     log::warn!("[CAP] scrap set_gdi() failed, falling back to primary");
                 }
@@ -224,7 +286,7 @@ fn build_on_current_desktop() -> Result<(Box<dyn TraitCapturer>, usize, usize), 
     let (cap, w, h) =
         crate::capture::gdi::primary().map_err(|e| format!("gdi primary failed: {}", e))?;
     log::info!("[CAP] Capturer ready (GDI primary) {}x{}", w, h);
-    Ok((cap, w, h))
+    Ok((cap, w, h, false))
 }
 
 /// GDI 捕获写 SHMEM（由 SYSTEM 子进程捕获线程调用）。
@@ -242,6 +304,11 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
         }
     };
     log::info!("[CAP] SHMEM opened size={}", shmem.len());
+    // 一行说明安全桌面上会不会先试 DXGI：排查时不必再猜环境变量有没有传到子进程
+    log::info!(
+        "[CAP] secure-desktop DXGI probe: {}",
+        if dxgi_on_secure_enabled() { "enabled" } else { "disabled (SOS_SECURE_DXGI)" }
+    );
     if shmem.len() < ADDR_FRAME {
         log::error!("[CAP] SHMEM too small: {} < {}", shmem.len(), ADDR_FRAME);
         return;
@@ -270,6 +337,12 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
     // （现象：锁屏一次以后就再也看不到登录界面）。
     let mut cap: Option<(Box<dyn TraitCapturer>, usize, usize)> = None;
     let mut next_build_at = std::time::Instant::now();
+    // 当前采集器是不是「安全桌面上先试的 DXGI」：是的话要盯宽限期
+    let mut cap_is_dxgi = false;
+    // 本次采集器建成的时刻（宽限期起点）
+    let mut cap_built_at = std::time::Instant::now();
+    // 自本采集器建成以来写出的帧数（判定 DXGI 是否真的能出帧）
+    let mut frames_since_build: u64 = 0;
 
     let mut first = true;
     let mut paused_logged = false;
@@ -318,6 +391,9 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
                 paused_logged = true;
                 // 释放采集器：它的 GDI DC 绑定在安全桌面上，留着只是占句柄
                 cap = None;
+                cap_is_dxgi = false;
+                // 本次安全桌面结束：下次激活重新给 DXGI 一次机会
+                FORCE_GDI.store(false, Ordering::Relaxed);
                 status_sent = false;
                 failing_since = None;
                 // 回到**当前输入桌面**（通常是 Default）。`SetThreadDesktop`
@@ -418,8 +494,11 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
                 continue;
             }
             match build_capturer() {
-                Ok(c) => {
-                    cap = Some(c);
+                Ok((c, w, h, is_dxgi)) => {
+                    cap = Some((c, w, h));
+                    cap_is_dxgi = is_dxgi;
+                    cap_built_at = std::time::Instant::now();
+                    frames_since_build = 0;
                     if build_failures > 0 {
                         log::info!(
                             "[CAP] Capturer available again after {} failed attempts",
@@ -448,6 +527,22 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
                     }
                 }
             }
+            continue;
+        }
+
+        // 宽限期看门狗：DXGI 若在安全桌面上出不了帧，别让控制端一直黑着。
+        // 只判「建成后有没有写出过帧」，不看错误类型 —— DXGI 在这里的表现是
+        // 一直 WouldBlock（桌面无变化），与「正常工作但画面静止」无法区分，
+        // 所以只能用「多久没出帧」这个可观测事实来判定。
+        if cap_is_dxgi && frames_since_build == 0 && cap_built_at.elapsed() >= DXGI_PROBE_GRACE {
+            log::warn!(
+                "[CAP] DXGI produced no frame within {:?} on this desktop, switching to GDI",
+                DXGI_PROBE_GRACE
+            );
+            FORCE_GDI.store(true, Ordering::Relaxed);
+            cap = None;
+            cap_is_dxgi = false;
+            next_build_at = std::time::Instant::now();
             continue;
         }
 
@@ -482,6 +577,7 @@ pub fn run(shmem_name: &str, active: Arc<AtomicBool>) {
                         unsafe { signal_ready(ready_event) };
                     }
                     frame_count += 1;
+                    frames_since_build += 1;
                     cap_err_count = 0;
                     hard_err_count = 0;
                     // 真的采到了 → 清掉失败计时，并允许下一次硬状态重新发说明图
