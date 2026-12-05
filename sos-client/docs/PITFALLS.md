@@ -14,12 +14,16 @@
   `E_INVALIDARG`（被映射成 `Other` → 连续重建 5 次 → 静默降级 GDI），现象是「开了 HDR
   之后变卡」而日志毫无线索。解法是 `IDXGIOutput5::DuplicateOutput1` 传一张只含
   `B8G8R8A8_UNORM` 的格式表，让 DXGI 替我们转色。
-  **但 `DuplicateOutput1` 不是「现代系统就有」**：实测一台 AMD Radeon 780M（核显，
-  vendor 0x1002，非虚拟适配器）的 Win11 上，`\\.\DISPLAY6` 用任何格式表（BGRA8 /
-  BGRA8+RGBA8 / FP16 / FP16+BGRA8）都会被拒 `0x887A0004`，而同一输出上
-  `DuplicateOutput` 成功。所以回退分支是必需路径，不是只给 Win8/8.1 用的保险；
-  真遇到「Duplication1 不可用 + 桌面非 BGRA8」时，自建采集器返回 `Unsupported` 让上层
-  降档，而不是抛一个看不懂的 HRESULT。**8bit SDR 桌面永远触发不到格式那条**。
+  **这条路径在本机确实可达**：Sunshine 的日志（`C:\Program Files\Sunshine\config\
+  sunshine.log`，2026-11-25）记录过本机桌面为 `DXGI_FORMAT_R16G16B16A16_FLOAT`、
+  2880x1800 —— 也就是这台机器真的会出现 FP16/HDR 桌面，不是理论情况。
+  **但 `DuplicateOutput1` 不一定成功**：2026-12-06 在 2560x1440/8bit 的外接屏
+  （`\\.\DISPLAY6`，AMD Radeon 780M，非虚拟适配器）上，任何格式表都被拒
+  `0x887A0004`，而同一毫秒级的 `DuplicateOutput` 却成功。**未能定性**是驱动/显示配置
+  限制还是「输出已被别的抓屏程序占用」（当时代理机上正跑着远控 RustDesk，Sunshine 空闲；
+  要隔离只能停掉占用方，会打断正在进行的远控会话，所以没做）。
+  因此回退分支是**必需路径**，不是只给 Win8/8.1 的保险；回退后若桌面确实不是 BGRA8，
+  自建采集器返回 `Unsupported` 让上层降档，而不是抛一个看不懂的 HRESULT。
 - **HDR / 显示模式切换要先看 `factory->IsCurrent()`**：它比等 `AcquireNextFrame` 报错
   更早也更便宜（一次 COM 调用/帧）。返回 false 时直接返回 `ConnectionReset` 让上层重建。
 - **DRM 保护内容**：`DXGI_OUTDUPL_FRAME_INFO::ProtectedContentMaskedOut` 为真时系统会
