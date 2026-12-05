@@ -45,7 +45,6 @@ struct Cli {
     /// 并通过本开关告知子进程，避免两侧名字不一致导致连不上。
     #[arg(long, default_value_t = false)]
     no_global: bool,
-
 }
 
 pub async fn run() -> ResultType<()> {
@@ -98,7 +97,16 @@ pub async fn run() -> ResultType<()> {
     if cli.service {
         // 与主进程保持一致：主进程启用全局命名空间失败时会传 --no-global
         crate::ipc::shmem::set_global_namespace(!cli.no_global);
-        return crate::app::system::run_service();
+
+        // 会话运行时要连的服务器/公钥/密码由主进程透传到本进程的 argv，这里按同一套规则
+        // 再解析一遍，得到与主进程一致的一份（注册表里的设备 ID 也是同一个）。
+        let config = crate::app::config::SosConfig::from_cli_and_registry(
+            &cli.manager,
+            &cli.relay,
+            &cli.key,
+            &cli.password,
+        )?;
+        return crate::app::system::run_service(config);
     }
 
     // ── 主进程模式 ──
@@ -132,9 +140,6 @@ pub async fn run() -> ResultType<()> {
         crate::ui::consent::CONSENT_TIMEOUT.as_secs()
     );
 
-    // 硬件编码器探测：后台线程，不影响启动。探测完成后 `video` 才会在
-    // 协商里声明并能选用 H.264 / H.265；探测没完成时一律按「没有硬件」处理（走 VP9）。
-    crate::video::hwenc::probe_async();
 
     // 1a. 输出主进程令牌诊断
     #[cfg(windows)]
@@ -197,40 +202,43 @@ pub async fn run() -> ResultType<()> {
     }
 
     // 密码策略：
-    //   --password 传入 → 永久固定，不保存注册表，不断开刷新
-    //   未传入       → 自动生成临时密码，每次连接断开后刷新
-    let cli_password_provided = !config.password.is_empty();
-    let temp_pwd = if cli_password_provided {
+    //   --password 传入 → 永久固定
+    //   未传入       → 启动时生成临时密码
+    //
+    // 会话运行时在 SYSTEM 子进程里，密码真正生效的地方在那里；本进程这一份只用于托盘显示，
+    // 并要经命令行透传给子进程（见 5.）。两边必须同值 —— 用户是照托盘念给技术人员的。
+    //
+    // 注意：临时密码不再随连接断开刷新。轮换出来的新密码没法同步回父进程的托盘（控制通道
+    // 里没有这类消息），照旧轮换只会让托盘显示一个已经失效的密码，比不轮换更糟。
+    let temp_pwd = if !config.password.is_empty() {
         config.password.clone()
     } else {
         crate::app::config::generate_temp_password()
     };
     crate::app::config::set_current_password(temp_pwd.clone());
-    if cli_password_provided {
-        log::info!("Using fixed CLI password (not regenerated on disconnect)");
+    if config.password.is_empty() {
+        log::info!("Temporary password (fixed until exit): {}", temp_pwd);
     } else {
-        log::info!(
-            "Temporary password (will refresh each connection): {}",
-            temp_pwd
-        );
+        log::info!("Using fixed CLI password");
     }
 
-    // 4. 创建 SOS 自有 SHMEM（固定名 "sos"，SYSTEM 子进程常驻写帧）
-    let _shmem = match crate::ipc::shmem::create_shmem(crate::capture::display::primary_size()) {
-        Ok(m) => m,
-        Err(e) => {
-            log::error!("Failed to create SOS SHMEM: {}", e);
-            return Err(e);
-        }
-    };
+    // SHMEM 帧通道已随架构反转删除：采集与编码都在 SYSTEM 子进程内，
+    // 主进程不再需要「子进程写帧、我读出来编码」那条中转。
 
     // 创建输入管道服务器（Main → System 输入事件）
     let (pipe_tx, _) =
         crate::ipc::pipe::create_pipe_server(crate::app::constants::INPUT_PIPE, crate::ipc::pipe::PIPE_ACCESS_OUTBOUND);
     crate::ipc::pipe::set_down_tx(pipe_tx);
 
-    // 创建捕获启停命名事件（替代原 CONTROL_PIPE，统一为内核事件模型）
-    let (capture_start_event, capture_stop_event) = unsafe {
+    // 建 `Global\` 命名对象前先启用 SeCreateGlobalPrivilege：与改造前顺序一致
+    // （那时的调用藏在建帧共享内存里），失败只影响能否跨会话，会话内命名仍可用。
+    if !crate::ipc::shmem::enable_create_global_privilege() {
+        log::warn!("SeCreateGlobalPrivilege unavailable, falling back to session-local names");
+    }
+
+    // 创建捕获启停命名事件。反转后事件由**子进程**打开并使用（它现在自己跑安全桌面监听），
+    // 主进程只负责在拉起子进程之前把内核对象建出来 —— 否则子进程启动早期 OpenEventW 会扑空。
+    let _capture_events = unsafe {
         extern "system" {
             fn CreateEventW(sa: *const u8, manual: i32, initial: i32, name: *const u16) -> isize;
         }
@@ -254,63 +262,39 @@ pub async fn run() -> ResultType<()> {
         (start, stop)
     };
 
-    // 5. 以 SYSTEM 身份启动子进程（常驻），获取进程句柄用于看门狗
+    // 4a. 控制通道：子进程的界面请求（确认弹窗 / 设备编号 / 撤回）由本进程处理。
+    //     服务端必须先于拉起子进程建好，否则子进程要白等它那 6 秒的连接重试窗口。
+    let (ctrl_tx, mut ctrl_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::ipc::control::ControlMsg>();
+    let _ = CONTROL_TX.set(ctrl_tx);
+    spawn_control_server();
+
+    // 5. 以 SYSTEM 身份启动子进程（常驻），获取进程句柄用于看门狗。
+    //    会话运行时要连的服务器、公钥和密码都在子进程里生效，必须一起透传下去。
+    let inherit = crate::app::system::SubProcessArgs {
+        manager: cli.manager.clone(),
+        relay: cli.relay.clone(),
+        key: cli.key.clone(),
+        password: temp_pwd,
+    };
     #[cfg(windows)]
     let global_ns = crate::ipc::shmem::uses_global_namespace();
     #[cfg(windows)]
-    let sub_proc_handle = crate::app::system::launch_system_sub_process(cli.debug, global_ns);
+    let sub_proc_handle =
+        crate::app::system::launch_system_sub_process(cli.debug, global_ns, &inherit);
 
     // 5a. SYSTEM 子进程存活看门狗：基于进程句柄的 WaitForSingleObject 监控
-    //     零轮询、零心跳 — 纯事件驱动。子进程死亡时自动重建管道 + 重启子进程。
-    crate::app::watchdog::spawn(sub_proc_handle, cli.debug);
+    //     零轮询、零心跳 — 纯事件驱动。子进程死亡时自动重建管道/控制通道 + 重启子进程。
+    crate::app::watchdog::spawn(sub_proc_handle, cli.debug, inherit);
 
-    // 6. 启动 SOS 自建视频链路（替代上游 video_service）
-    //    采集 → I420 转换 → 自建 libvpx 编码 → 通道发送。
-    //    绕开 scrap 的 codec_thread_num 线程钳制与每帧 flush。
-    crate::video::start();
-    log::info!("SOS video pipeline started ({})", crate::video::describe());
+    // 6. 视频管线 / 安全桌面监听 / 剪贴板 / 信令都已搬进 SYSTEM 子进程（见 `app::system::run_service`），
+    //    本进程不再持有任何会话运行时状态。
 
-    // 6a. UAC 监控：SosWaitForDesktopSwitch 内部封装 SetWinEventHook + 消息泵
-    //     调用线程阻塞等待桌面切换，零轮询、零 sleep。
-    crate::app::secure_watch::spawn(capture_start_event, capture_stop_event);
-
-    // 5b. 启动上游 clipboard_service（剪贴板同步，含文件剪贴板）
-    log::info!("Starting upstream clipboard service...");
-    let clip_svc = librustdesk::server::clipboard_service::new("clipboard".into());
-    crate::app::config::set_clipboard_service(clip_svc);
-    log::info!("Clipboard service started (upstream)");
-
-    // 5c. 初始化 cliprdr 上下文（OLE 文件剪贴板引擎，用于远程文件粘贴）
-    #[cfg(windows)]
-    {
-        log::info!("Initializing cliprdr context for file clipboard...");
-        clipboard::ContextSend::enable(true);
-        if clipboard::ContextSend::is_enabled() {
-            log::info!("Cliprdr context initialized successfully");
-        } else {
-            log::warn!("Cliprdr context initialization failed - file clipboard may not work");
-        }
-    }
-
-    // 6. 创建托盘（tokio unbounded channel，支持异步 recv，无需轮询）
+    // 7. 创建托盘（tokio unbounded channel，支持异步 recv，无需轮询）
     let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel::<crate::app::tray::TrayCommand>();
-    let tray_tx_for_rendezvous = tray_tx.clone();
     std::thread::spawn(move || {
         if let Err(e) = crate::app::tray::run(tray_tx) {
             log::error!("Tray thread error: {}", e);
-        }
-    });
-
-    // 8. 创建密码刷新通道（仅未传入 --password 时才需要断开后刷新）
-    let (pwd_refresh_tx, mut pwd_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-    // 8. 启动信令注册任务（后台持续运行）
-    let rendezvous_config = config.clone();
-    let rendezvous_handle = tokio::spawn(async move {
-        if let Err(e) =
-            crate::net::rendezvous::run(rendezvous_config, tray_tx_for_rendezvous, pwd_refresh_tx).await
-        {
-            log::error!("Rendezvous service error: {}", e);
         }
     });
 
@@ -319,25 +303,17 @@ pub async fn run() -> ResultType<()> {
         config.id
     );
 
-    // 9. 主事件循环：接受托盘命令 + 密码刷新通知 + 保持运行
+    // 8. 主事件循环：托盘命令 + 控制通道消息（子进程的界面请求）合成一个 select。
+    //    会话运行时全在子进程里，所以这里除了界面响应只剩生命周期。
     loop {
         tokio::select! {
-            // 密码刷新通知：连接断开后重新生成临时密码（仅当未通过 --password 固定时生效）
-            Some(()) = pwd_refresh_rx.recv() => {
-                if cli_password_provided {
-                    log::trace!("CLI password is fixed, ignoring password refresh trigger");
-                } else {
-                    let new_pwd = crate::app::config::generate_temp_password();
-                    crate::app::config::set_current_password(new_pwd.clone());
-                    log::info!("Connection closed, regenerated temporary password: {}", new_pwd);
-                }
-            }
-
             // 托盘命令（事件驱动，零轮询）
             cmd = tray_rx.recv() => {
                 match cmd {
                     Some(crate::app::tray::TrayCommand::Exit) | None => {
                         log::info!("Exit requested via tray");
+                        // 子进程是 SYSTEM 身份，不会随本进程一起退出；先让它自己收场。
+                        notify_sub_process_exit();
                         break;
                     }
                     Some(crate::app::tray::TrayCommand::ShowInfo) => {
@@ -346,16 +322,152 @@ pub async fn run() -> ResultType<()> {
                     }
                 }
             }
+
+            // 子进程的界面请求（确认弹窗 / 设备编号 / 撤回）
+            Some(msg) = ctrl_rx.recv() => handle_control_msg(msg),
         }
     }
-
-    // 8. 清理：通知信令任务退出
-    rendezvous_handle.abort();
 
     log::info!("SOS client exiting.");
     Ok(())
 }
 
+// ── 控制通道服务端（主进程侧） ──
+
+/// 控制通道读线程 → tokio 事件循环的转发端。
+///
+/// 读线程是普通 std 线程，不能在那里弹窗：`ui::consent::confirm` 最长等 180 秒，占住
+/// 读线程后同一时间到达的 `ConsentCancel` 就收不到，窗口会一直挂到超时、`GATE` 也被占住。
+/// 所以读线程只做转发，界面调用统一在事件循环里做。
+static CONTROL_TX: std::sync::OnceLock<
+    tokio::sync::mpsc::UnboundedSender<crate::ipc::control::ControlMsg>,
+> = std::sync::OnceLock::new();
+
+/// 当前控制通道服务端。看门狗重启子进程后会整体替换。
+static CONTROL_SERVER: std::sync::Mutex<Option<std::sync::Arc<crate::ipc::control::ControlServer>>> =
+    std::sync::Mutex::new(None);
+
+fn control_server() -> Option<std::sync::Arc<crate::ipc::control::ControlServer>> {
+    CONTROL_SERVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 建立控制通道服务端并挂上读线程。
+///
+/// 建链（`ControlServer::accept`）整个放在后台线程：它会阻塞到子进程接入，子进程起不来时
+/// 不能把主进程一起挂住；看门狗重启子进程后也是靠再调一次本函数把通道重建起来。
+/// 关掉当前控制通道服务端（子进程已死，通道作废）。
+///
+/// 必须在重建之前调：命名管道是单实例的，旧实例句柄不关就建不出新实例，新子进程会
+/// 连不上通道、接着在启动阶段退出，看门狗于是陷入重启循环。
+pub(crate) fn reset_control_server() {
+    let old = CONTROL_SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(server) = old {
+        server.close();
+    }
+}
+
+pub(crate) fn spawn_control_server() {
+    std::thread::spawn(|| {
+        // 建链会阻塞到子进程接入，所以整段放后台线程：子进程起不来时不能把主进程一起挂住。
+        let Some(server) = crate::ipc::control::ControlServer::accept(
+            crate::app::constants::CONTROL_TO_SUB,
+            crate::app::constants::CONTROL_TO_MAIN,
+        ) else {
+            log::error!("[CTRL] cannot establish the control channel");
+            return;
+        };
+        // 分发线程只做转发，不弹窗：`ui::consent` 最长等 180 秒，占住它之后同一时间到达的
+        // `ConsentCancel` 就收不到，窗口会一直挂到超时、`GATE` 也被占住。
+        server.spawn_dispatch(|_server, msg| match CONTROL_TX.get() {
+            Some(tx) => {
+                if tx.send(msg).is_err() {
+                    log::warn!("[CTRL] event loop is gone, dropping a control message");
+                }
+            }
+            None => log::warn!("[CTRL] event loop not ready, dropping a control message"),
+        });
+        *CONTROL_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+        log::info!("[CTRL] control channel ready");
+    });
+}
+
+/// 通知子进程退出（托盘退出 / 主进程收尾）。
+fn notify_sub_process_exit() {
+    match control_server() {
+        Some(server) => {
+            if !server.send(&crate::ipc::control::ControlMsg::Exit) {
+                log::warn!("[CTRL] failed to send Exit to the sub-process");
+            }
+        }
+        // 通道还没建好（子进程没起来）：子进程那边会在输入管道断开后自己退。
+        None => log::warn!("[CTRL] no control channel yet, sub-process will exit with the pipe"),
+    }
+}
+
+/// 处理子进程发来的界面请求。
+fn handle_control_msg(msg: crate::ipc::control::ControlMsg) {
+    use crate::ipc::control::ControlMsg;
+
+    match msg {
+        ControlMsg::ConsentRequest {
+            req_id,
+            id,
+            name,
+            platform,
+            addr,
+            file_transfer,
+        } => {
+            // 弹窗要等最多 CONSENT_TIMEOUT（180s），必须放独立任务，不能占住事件循环。
+            let peer = crate::ui::consent::PeerHint {
+                id,
+                name,
+                platform,
+                addr,
+                file_transfer,
+            };
+            tokio::spawn(async move {
+                let decision = crate::ui::consent::confirm(peer).await;
+                let Some(server) = control_server() else {
+                    log::warn!("[CTRL] no control channel to answer req_id={}", req_id);
+                    return;
+                };
+                let msg = ControlMsg::ConsentDecision {
+                    req_id,
+                    outcome: consent_outcome(decision),
+                };
+                if !server.send(&msg) {
+                    log::warn!("[CTRL] failed to send the consent decision req_id={}", req_id);
+                }
+            });
+        }
+        // 控制端在等待期间断开了（或它的密码先通过）：立刻收窗，别占着 GATE 白等到超时。
+        ControlMsg::ConsentCancel => crate::ui::consent::cancel_pending(),
+        ControlMsg::ShowDeviceId { id } => crate::ui::device_id::show(&id),
+        ControlMsg::CloseDeviceId => crate::ui::device_id::close(),
+        other => log::warn!(
+            "[CTRL] ignoring a message meant for the sub-process: {:?}",
+            other
+        ),
+    }
+}
+
+/// 把弹窗结果映射成子进程能理解的三态。
+///
+/// `Unavailable` 表示窗口根本没建出来（无交互桌面 / win32 失败），**不能**并进 `Rejected`：
+/// 子进程要据此退回「只认密码」，并进去会把锁屏场景下凭密码本可进来的连接挡掉。
+fn consent_outcome(decision: crate::ui::consent::Decision) -> crate::ipc::control::ConsentOutcome {
+    use crate::ipc::control::ConsentOutcome;
+
+    match decision {
+        crate::ui::consent::Decision::Accepted => ConsentOutcome::Accepted,
+        crate::ui::consent::Decision::Unavailable => ConsentOutcome::Unavailable,
+        // Rejected / Cancelled / TimedOut / Busy：没拿到用户的明确同意。
+        _ => ConsentOutcome::Rejected,
+    }
+}
 /// libsodium 必须在**任何**加密调用之前初始化。
 ///
 /// `sodium_init()` 会为库里每个原语挑选实现，而迟到的调用会把 Poly1305 换掉 ——

@@ -301,21 +301,18 @@ rustdesk-sos.exe -m hbbs.example.com -r hbbr.example.com -k <base64-pubkey> -p m
 `--debug` 会打开大量诊断日志（信令收包、QoS 采样、分阶段耗时等），
 生产环境不要开。
 
-### 实验开关：安全桌面用 DXGI 抓屏
+### 安全桌面抓屏：DXGI 优先，GDI 回退
 
-锁屏 / UAC 期间的画面由 SYSTEM 子进程用 GDI（`BitBlt`，固定开销 7-8ms/帧）抓取。
-设环境变量 `SOS_SECURE_DXGI=1` 后，子进程会**先试自建 DXGI 采集器**：
+锁屏 / UAC 期间的画面由 SYSTEM 子进程抓取。默认**先试自建 DXGI 采集器**（经
+`SosSwitchToInputDesktop()` 切到 Winlogon 桌面后建立），3 秒内出不了帧才回退 GDI
+（`BitBlt`）。实测（2026-12-06，session 1 物理登录、连续锁屏 4 次）DXGI 全部成功：
+首帧 107ms、全程零回退；对比 GDI 在同等条件下要先经历 33-43 帧 `BitBlt: 句柄无效`
+才恢复，且每帧多付 7-8ms 的 win32k 往返。
 
-- 建得起来且 3 秒内出帧 → 这一路省掉 `BitBlt` 的 win32k 往返；
-- 建不起来或 3 秒没帧 → 自动回退 GDI（本次激活期间不再重试），最多黑 3 秒，
-  不会卡死；下次锁屏重新试一次。
-
-环境变量由主进程继承给 SYSTEM 子进程，所以只需在启动主程序前设置。判断是否生效看
-日志里这一行：`[CAP] secure-desktop DXGI probe: enabled`；探针本身会打
-`[CAP] DXGI capturer created on ...` 或 `[CAP] DXGI create failed on ...`。
-
-默认关闭：现场记录是安全桌面上 DXGI 拿不到像素（见 [`docs/PITFALLS.md`](docs/PITFALLS.md)「采集」），
-开着只是多一次探测，不改默认行为。
+回退是自动的：某次安全桌面内若 DXGI 建不起来或 3 秒无帧，本次激活期间不再重试，
+安全桌面结束（暂停采集）时复位。判断走了哪条路看 SYSTEM 子进程日志
+（`rustdesk-sos-system.log`）里的 `[CAP] Capturer ready (dxgi...|gdi...)` 与
+`Heartbeat: N frames written (DXGI|GDI)`。
 
 ### 中继选择
 

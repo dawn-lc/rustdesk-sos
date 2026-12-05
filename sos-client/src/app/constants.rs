@@ -40,6 +40,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 命名管道本来就在全局命名空间（`\\.\pipe\`），跨会话可用，无需改动。
 pub const INPUT_PIPE: &str = r"\\.\pipe\sos_input";
 
+/// 控制通道管道名（子进程 → 主进程的 UI 请求，主进程 → 子进程的决定/退出）
+///
+/// 命名管道放在 `\\.\pipe\` 下本来就是机器级命名空间（与 `INPUT_PIPE` 同理），
+/// 跨会话可用，因此不需要 `Global\` 前缀 —— 那只对按会话隔离的共享内存/命名事件才必要。
+/// 主进程 → 子进程（回传确认决定、通知退出）。
+pub const CONTROL_TO_SUB: &str = r"\\.\pipe\sos_control_to_sub";
+
+/// 子进程 → 主进程（连接确认请求、设备编号窗、撤回）。
+pub const CONTROL_TO_MAIN: &str = r"\\.\pipe\sos_control_to_main";
+
 /// 输入管道消息类型
 pub const MSG_MOUSE: u32 = 1;
 pub const MSG_KEY: u32 = 2;

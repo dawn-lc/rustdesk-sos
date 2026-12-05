@@ -74,17 +74,17 @@ sos-client/
 │   ├── main.rs           二进制入口（14 行）：GUI 子系统属性 + `#[tokio::main]` → `app::run()`
 │   ├── app.rs            进程生命周期域根（域根与目录同名同级，不用 `xxx/mod.rs`）
 │   ├── app/
-│   │   ├── run.rs        原 `main.rs` 主体：CLI、模式分发、主进程装配（控制台 / 看门狗 / 安全桌面监听已拆出）
+│   │   ├── run.rs        CLI、模式分发、主进程装配（UI/托盘 + 控制通道服务端 + 看门狗）
 │   │   ├── console.rs    调试控制台挂接：AttachConsole + CreateFile("CONOUT$") + SetStdHandle，`setup(debug, service)`
 │   │   ├── bootstrap.rs  日志初始化（主进程 / SYSTEM 各一套文件）、单实例互斥体
 │   │   ├── config.rs     注册表配置 + CLI 合并
 │   │   ├── constants.rs  全局常量、`Global\` 事件名、`VERSION`
-│   │   ├── system.rs     SYSTEM 子进程启动与服务循环
+│   │   ├── system.rs     SYSTEM 子进程启动 + 会话运行时装配（网络/采集/编码/输入/剪贴板）
 │   │   ├── tray.rs       托盘图标与菜单
 │   │   ├── cpu.rs        `GetSystemTimes` CPU 采样
 │   │   ├── watchdog.rs   SYSTEM 子进程存活看门狗：WaitForSingleObject 事件驱动 + 启动期失败指数退避（`SUBPROC_*` 常量在此）
-│   │   └── secure_watch.rs 安全桌面（锁屏 / UAC）监听线程，`UAC_FALLBACK_POLL_INTERVAL` / `SECURE_READY_WAIT_MS` / `SECURE_POLL_INTERVAL_MS` 随迁至此
-│   ├── capture.rs        采集域根 + SYSTEM 子进程采集线程（安全桌面经 GDI 抓屏写 SHMEM）
+│   │   └── secure_watch.rs 安全桌面（锁屏 / UAC）监听线程（跑在 SYSTEM 子进程里），`UAC_FALLBACK_POLL_INTERVAL` / `SECURE_POLL_INTERVAL_MS` 在此
+│   ├── capture.rs        采集域根：按当前桌面建采集器（DXGI 优先 → GDI → primary），不持有循环
 │   ├── capture/
 │   │   ├── dxgi.rs       自建 DXGI Desktop Duplication 采集器
 │   │   ├── gdi.rs        自建 GDI 采集器（自检 / 逐档降级 / 变化检测 / 状态图）
@@ -117,8 +117,9 @@ sos-client/
 │   │   └── file_transfer.rs 文件传输作业管理
 │   ├── ipc.rs            IPC 域根
 │   ├── ipc/
-│   │   ├── pipe.rs       命名管道（主进程 ↔ SYSTEM 子进程）
-│   │   └── shmem.rs      共享内存帧通道
+│   │   ├── pipe.rs       命名管道（主 → 子，输入事件）
+│   │   ├── control.rs    双向控制通道（UI 请求 / 决定）
+│   │   └── shmem.rs      跨会话命名规则（帧通道已删）
 │   ├── input.rs          远程鼠标/键盘注入（单文件，无子模块）
 │   ├── ui.rs             本机用户界面域根
 │   ├── ui/
@@ -152,7 +153,7 @@ sos_vpx;`，直接链接库，于是按域分层：
 两条约束是这次分层的直接后果，改目录前先看：
 
 - **域根与目录必须同名同级**（`app.rs` + `app/`），不要改回 `app/mod.rs`。
-- **域根本身也放实现，但只放「循环与状态」**：`capture.rs` 是 SYSTEM 采集线程；
+- **域根本身也放实现，但只放「循环与状态」**：`capture.rs` 是采集器构建（`build_on_current_desktop`）；
   `video.rs` 现在只留 `capture_loop`（732 行，**故意不拆**）、`ActiveEncoder` /
   `CaptureState`、`create_capturer` / `classify_frame_error` / `demote_capturer`、
   两个通道类型别名与全部调优常量 —— 策略已经搬进 `video/` 里新增的 5 个子模块；
@@ -171,17 +172,17 @@ sos_vpx;`，直接链接库，于是按域分层：
 | 分组 | 模块 | 位置 | 职责 |
 | --- | --- | --- | --- |
 | 启动/进程 | `app` | `src/app.rs` | 域根 + `pub use run::run`；入口 `app::run()`（`mod run` 私有） |
-| | `app::run` | `src/app/run.rs` | 原 `main.rs` 主体：CLI 解析、模式分发、主进程装配（控制台 / 看门狗 / 安全桌面监听已拆出） |
+| | `app::run` | `src/app/run.rs` | CLI 解析、模式分发、**主进程装配**：只建 UI/托盘、控制通道服务端、看门狗、拉起子进程 |
 | | `app::console` | `src/app/console.rs` | 调试控制台挂接：`AttachConsole` + `CreateFile("CONOUT$")` + `SetStdHandle`，签名 `setup(debug, service)` |
 | | `app::watchdog` | `src/app/watchdog.rs` | SYSTEM 子进程存活看门狗：`WaitForSingleObject` 事件驱动 + 启动期失败指数退避（`SUBPROC_*` 常量随迁） |
-| | `app::secure_watch` | `src/app/secure_watch.rs` | 安全桌面（锁屏 / UAC）监听线程，`spawn(capture_start_event, capture_stop_event)`（三个轮询/等待常量随迁） |
+| | `app::secure_watch` | `src/app/secure_watch.rs` | 安全桌面（锁屏 / UAC）监听线程，`spawn()`：只判定 + 设 `video::set_uac_active`，跑在子进程里 |
 | | `app::bootstrap` | `src/app/bootstrap.rs` | 日志初始化（主进程 / SYSTEM 子进程各一套文件）、单实例互斥体 |
 | | `app::config` | `src/app/config.rs` | 注册表配置（`HKLM\SOFTWARE\RustDeskSOS\`）+ CLI 合并 |
 | | `app::constants` | `src/app/constants.rs` | 全局常量、`Global\` 内核对象名、`VERSION` |
-| | `app::system` | `src/app/system.rs` | SYSTEM 子进程启动与服务循环 |
+| | `app::system` | `src/app/system.rs` | SYSTEM 子进程启动 + **会话运行时装配**（video/rendezvous/clipboard/input/secure_watch） |
 | | `app::tray` | `src/app/tray.rs` | 托盘图标与菜单 |
 | | `app::cpu` | `src/app/cpu.rs` | `GetSystemTimes` CPU 采样（替代上游 PDH） |
-| 捕获 | `capture` | `src/capture.rs` | SYSTEM 子进程采集线程（写 SHMEM），安全桌面图像降级 |
+| 捕获 | `capture` | `src/capture.rs` | 采集器构建与桌面切换（`build_on_current_desktop` / `switch_to_input_desktop`）；`FORCE_GDI` 策略在此 |
 | | `capture::dxgi` | `src/capture/dxgi.rs` | 自建 DXGI Desktop Duplication 采集器 |
 | | `capture::gdi` | `src/capture/gdi.rs` | 自建 GDI 采集器（自检 / 逐档降级 / 变化检测 / 状态图） |
 | | `capture::display` | `src/capture/display.rs` | 显示器枚举与按名查尺寸 |
@@ -201,7 +202,8 @@ sos_vpx;`，直接链接库，于是按域分层：
 | | `net::rtt` | `src/net/rtt.rs` | RTT 采样 min-filter：`RttFilter` + `RTT_WINDOW`(5) + `MAX_TRUSTED_RTT_MS`；`Session` 持有一个实例而不是 `VecDeque` |
 | | `net::file_transfer` | `src/net/file_transfer.rs` | 文件传输作业管理 |
 | IPC | `ipc::pipe` | `src/ipc/pipe.rs` | 命名管道（主进程 ↔ SYSTEM 子进程） |
-| | `ipc::shmem` | `src/ipc/shmem.rs` | 共享内存帧通道 |
+| | `ipc::control` | `src/ipc/control.rs` | 双向控制通道：`ConsentRequest` / `ConsentDecision`（三态）/ `ShowDeviceId` / `Exit` |
+| | `ipc::shmem` | `src/ipc/shmem.rs` | 跨会话命名（`scoped_name` / `uses_global_namespace` / 特权启用） |
 | 输入 | `input` | `src/input.rs` | 远程鼠标/键盘注入（单文件，无子模块） |
 | 界面 | `ui::consent` | `src/ui/consent.rs` | 连接确认弹窗（Win32 置顶窗口，默认启用；锁屏/UAC 时由调用方跳过） |
 | | `ui::device_id` | `src/ui/device_id.rs` | 设备编号窗：注册上管理服务器后弹一次、置顶居中、**不自动关**；用户关闭或入站控制请求到达才收，重连不重复弹 |
@@ -212,16 +214,15 @@ sos_vpx;`，直接链接库，于是按域分层：
 - `net` → `video` 约 30 处（`subscribe`/`unsubscribe`、`qos::with`、`request_keyframe`、
   `set_peer_codec_ability`、`display_info`、`cached_display_name` 等），
   `video` → `capture` 9 处，`net` → `capture` 5 处（`uac::*`、`display::primary_size`）；
-- `capture` → `ipc`（写帧）；`ipc` 与 `ui` **没有出边**。
+- `ipc` 与 `ui` **没有出边**（`capture` 不再依赖 `ipc`：帧通道已删）。
 
 这轮拆出的子模块没有改变上面这张图：`video/*` 仍在 `video` 域内部调用，`net::rtt`
 只被 `net::connection` 使用，`net::relay` 的两个纯函数只被 `net::rendezvous` 调用。
 
-**`ipc` 必须保持零出边。** 它只提供「命名共享内存原语」，至于帧缓冲区要多大由调用方
-算好传进来：`ipc::shmem::create_shmem(fallback)` 收一个回退尺寸参数，由
-`app::run` 传 `capture::display::primary_size()`。曾经这里是 `create_shmem()` 自己就地
-调 `capture::display::primary_size()`，于是 `ipc ↔ capture` 成了整个 crate 唯一的双向环；
-改成参数传入后就断开了。**以后别再让 `ipc` 回头查采集/会话状态** —— 真需要就加参数。
+**`ipc` 必须保持零出边。** 它只提供命名原语与控制通道消息编解码，不查采集/会话状态。
+（历史：帧共享内存时代 `create_shmem()` 曾就地调 `capture::display::primary_size()`，
+让 `ipc ↔ capture` 成为整个 crate 唯一的双向环；后来改成参数传入，2026-12-06 反转后
+帧通道整体删除，这条环不复存在。）**以后别再让 `ipc` 回头查采集/会话状态。**
 
 改跨域调用时按这个真实图判断，不要按「底座只经 ipc 解耦」的设想去找依赖。
 
@@ -356,18 +357,26 @@ rust-analyzer 又慢又吃内存（实测 11.8 GB）**是正常的**，不是卡
 
 ## 6. 架构要点
 
-### 双进程
+### 双进程（2026-12-06 架构反转）
 
-主进程（用户权限，托盘 + 网络 + 全部服务）用 winlogon 令牌把自身以 SYSTEM 身份再
-拉起一份 `--service` 实例，后者只负责在安全桌面出现时往共享内存写帧。
+**会话运行时在 SYSTEM 子进程里**：网络主循环、采集、硬件编码与编码验证、采集/编码
+故障回退、模拟输入、文件传输，全部跑在 `--service` 实例内。**主进程只做 UI 与生命周期**：
+托盘、设备编号窗、连接确认弹窗、看门狗、以及控制通道的服务端。
 
-- 帧数据走 SHMEM（`ipc::shmem`），控制信令走命名管道（`ipc::pipe`）。
+反转的理由：采集与编码必须同进程，安全桌面（锁屏 / UAC）画面才抓得稳 —— 原来
+「子进程 GDI 抓屏写 SHMEM、主进程读出来编码」那条中转既多一份拷贝，又让主进程的
+采集线程拿不到安全桌面。反转后 `ipc::shmem` 的帧通道整条删除，只剩命名规则。
+
+- 输入事件走命名管道（`ipc::pipe`，主 → 子，单向）；UI 请求走双向控制通道
+  （`ipc::control`：子进程发 `ConsentRequest`，主进程回 `ConsentDecision`）。
+- **`ConsentOutcome` 必须保持三态**：`Unavailable` 表示弹窗没建出来，子进程要退回
+  「只认密码」；并进 `Rejected` 会把锁屏场景下凭密码本可进来的连接误拒。
 - **跨会话必须用 `Global\` 内核对象**：`app::constants` 的事件名带 `Global\` 前缀，
-  `ipc::shmem` 的私有 `os_id()` 生成 `Global\RustDeskSOS_{name}`，`scoped_name()` 统一取值。
+  `ipc::shmem::scoped_name()` 统一加前缀。
   创建方需**显式启用** `SeCreateGlobalPrivilege`（管理员令牌持有但默认禁用，且
   `AdjustTokenPrivileges` 部分授予也返回成功，必须再查 `GetLastError()==1300`）。
-- `create()` 失败会回退会话内命名，此时主进程按 `uses_global_namespace()` 给子进程
-  传 `--no-global`，**不能**把它送进别的会话（连不上 SHMEM/事件）。
+- 启用特权失败会回退会话内命名，此时主进程按 `uses_global_namespace()` 给子进程
+  传 `--no-global`，**不能**把它送进别的会话（连不上命名对象）。
 
 ### 自建视频链路
 
@@ -449,7 +458,7 @@ ConnectionRefused = 降档；其余 = 重建（连续 5 次才降档）。
 | `[SOS_DROP] n/m frames dropped (P%) target=Kkbps qos_fps=` | 仅 `edrop>0` 时 5s 一次 |
 | `[VIDEO:PERF] stale=` | 本窗口「重编保留帧」的次数 |
 | `[LOOP_RATE]` | 循环迭代率。跌到 0 说明主循环被某处 await 阻塞（历史病因见 `Conn` 拆半区） |
-| `[CAP] first frame written` | SYSTEM 子进程首帧落盘 SHMEM |
+| `[CAP] Capturer ready (...)` / `Heartbeat: N frames written (DXGI\|GDI)` | 子进程采集器类型与出帧率。安全桌面默认 DXGI，3 秒无帧回 GDI |
 
 `skip` / `wait` 计的是「抓到帧但判定未变化而丢弃」，静止桌面下很高是正常的。
 

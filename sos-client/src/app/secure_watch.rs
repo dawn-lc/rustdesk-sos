@@ -11,9 +11,6 @@
 /// 整个核心（4 核机器上正好 25%），并且每轮还附带一次全进程快照。
 const UAC_FALLBACK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// 安全桌面激活后等待 SYSTEM 子进程首帧的单次时长。
-const SECURE_READY_WAIT_MS: u32 = 500;
-
 /// watcher 线程等待桌面切换的**上限**。
 ///
 /// 钩子（`EVENT_SYSTEM_DESKTOPSWITCH`）只作为「加速器」：事件到了立刻醒，
@@ -27,47 +24,21 @@ const SECURE_READY_WAIT_MS: u32 = 500;
 /// 不是偶发丢事件。所以这里的上限是**必须**的，不能退回 `INFINITE`。
 const SECURE_POLL_INTERVAL_MS: u32 = 1000;
 
+/// 安全桌面监视线程。
+///
+/// 职责只剩两件：**判定**当前是否处于安全桌面（锁屏 / UAC），并据此设置
+/// [`crate::video::set_uac_active`]（抑制 DXGI 重探与尺寸重查）。
+///
+/// 采集与编码现在同在 SYSTEM 子进程内，采集器由 `video` 的采集线程自己按
+/// `desktop_changed()` 切桌面重建 —— 原来那套「主进程 SetEvent 通知子进程往 SHMEM
+/// 写帧、再等 CAPTURE_READY_EVENT 首帧」的内核事件通信已随 SHMEM 中转一起删除：
+/// 同一进程里两个线程不需要用命名事件对话，直接读一个 `AtomicBool` 就够了。
+///
+/// 判据与轮询上限的理由见 [`SECURE_POLL_INTERVAL_MS`] 的文档（必须有限超时，
+/// 锁屏 / RDP 断开后本会话收不到任何 WinEvent）。
 #[cfg(windows)]
-pub fn spawn(capture_start_event: isize, capture_stop_event: isize) {
-    let uac_w = {
-        scrap::Display::all()
-            .unwrap_or_default()
-            .first()
-            .map(|d| d.width() as usize)
-            .unwrap_or(1280)
-    };
-    let uac_h = {
-        scrap::Display::all()
-            .unwrap_or_default()
-            .first()
-            .map(|d| d.height() as usize)
-            .unwrap_or(720)
-    };
-
-    // 创建命名自动重置事件：捕获线程写完首帧后 SetEvent
-    let event_name_wide: Vec<u16> = crate::ipc::shmem::scoped_name(crate::app::constants::CAPTURE_READY_EVENT)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let ready_event = unsafe {
-        extern "system" {
-            fn CreateEventW(
-                sa: *const u8,
-                manual: i32,
-                initial: i32,
-                name: *const u16,
-            ) -> isize;
-        }
-        CreateEventW(std::ptr::null(), 0, 0, event_name_wide.as_ptr())
-    };
-
+pub fn spawn() {
     std::thread::spawn(move || {
-        extern "system" {
-            fn WaitForSingleObject(h: isize, ms: u32) -> u32;
-            fn SetEvent(h: isize) -> i32;
-        }
-        const WAIT_OBJECT_0: u32 = 0;
-
         // 判据是 `crate::capture::uac::secure_desktop()`：
         // 1. 主判据 `desktop_changed()`（本线程桌面名 != 输入桌面名），
         //    与上游一致，锁屏与 UAC 一并覆盖；
@@ -86,25 +57,17 @@ pub fn spawn(capture_start_event: isize, capture_stop_event: isize) {
         // 注意 `secure_desktop()` 检查的是**调用线程**的桌面，所以这个
         // 线程永远不能调用 `SetThreadDesktop`。
         let mut was_uac = crate::capture::uac::secure_desktop();
-        // 是否已经把视频切到「SYSTEM 子进程写 SHMEM」这条通路。
-        // 必须等首帧真的到位之后才切 —— 否则视频会取到一张永不更新的
-        // 共享内存帧，画面直接冻结（比停在旧画面上更糟）。
-        let mut secure_ready = false;
         // 钩子是否处于可用状态。诊断用的坑，但也是节流闸门：
         // 不可用时只打一条日志，之后退化成定时轮询。
         let mut hook_ok = true;
-        // 「等待首帧」日志只打一次，避免锁屏长时间期间刷屏
-        let mut secure_wait_logged = false;
 
-        // 启动时就已处于安全桌面（开机自启 + 机器锁着）：
-        // 这个状态下不会再发生「桌面切换」，钩子永远等不到事件，
-        // 所以必须在这里主动请求一次。
         if was_uac {
             log::info!(
-                "[SECURE] 启动时已处于安全桌面 → SetEvent(CAPTURE_START) ({})",
+                "[SECURE] 启动时已处于安全桌面 ({})",
                 crate::capture::uac::desktop_state()
             );
-            unsafe { SetEvent(capture_start_event) };
+            #[cfg(sos_vpx)]
+            crate::video::set_uac_active(true);
         }
 
         loop {
@@ -118,8 +81,7 @@ pub fn spawn(capture_start_event: isize, capture_stop_event: isize) {
             //
             // 现场日志就是第 2 种：`video` 在 583s 已经判定
             // `secure desktop active = true`，而这里的钩子一直静默，
-            // 直到 606s 客户端断开后才第一次触发 —— 25 秒内 SHMEM 从没
-            // 被注册，控制端全程黑屏（见下面 "SOS SHMEM not registered" 循环）。
+            // 直到 606s 客户端断开后才第一次触发。
             //
             // 代价：每秒一次 `desktop_changed()`（几个句柄操作）+ 最坏
             // 每秒一次进程快照（已限流到 1s）。远小于一次白跑的显示器枚举。
@@ -142,62 +104,22 @@ pub fn spawn(capture_start_event: isize, capture_stop_event: isize) {
 
             if uac && !was_uac {
                 log::info!(
-                    "[SECURE] 安全桌面激活（锁屏 / UAC）→ SetEvent(CAPTURE_START) ({})",
+                    "[SECURE] 安全桌面激活（锁屏 / UAC）({})",
                     crate::capture::uac::desktop_state()
                 );
                 was_uac = true;
-                // 通知 SYSTEM 子进程开始往 SHMEM 写帧
-                unsafe { SetEvent(capture_start_event) };
+                // 只设标志：采集器切换由 `video` 的采集线程自己按 `desktop_changed()` 做，
+                // 它才是真正持有采集器、需要切换桌面上下文的那个线程。
+                #[cfg(sos_vpx)]
+                crate::video::set_uac_active(true);
             } else if !uac && was_uac {
                 log::info!(
-                    "[SECURE] 安全桌面结束 → SetEvent(CAPTURE_STOP) ({})",
+                    "[SECURE] 安全桌面结束 ({})",
                     crate::capture::uac::desktop_state()
                 );
                 was_uac = false;
-                unsafe { SetEvent(capture_stop_event) };
-                if secure_ready {
-                    secure_ready = false;
-                    #[cfg(sos_vpx)]
-                    crate::video::set_uac_active(false);
-                }
-            }
-
-            // 安全桌面期间：等 SYSTEM 子进程的首帧，到了再把视频切过去。
-            // 没到就下一轮继续等（子进程那边会重试，不会退出）。
-            if uac && !secure_ready {
-                // 重复 SetEvent 是幂等的（子进程侧只是把 active 置 true），
-                // 但可以覆盖「子进程刚被看门狗重启，错过了最初的 START 信号」
-                // 这种情况 —— 否则新子进程会一直暂停在锁屏界面。
-                unsafe { SetEvent(capture_start_event) };
-                let ret = unsafe { WaitForSingleObject(ready_event, SECURE_READY_WAIT_MS) };
-                if ret != WAIT_OBJECT_0 {
-                    // 等不到首帧是「子进程没起来 / 采不到 / 在别的 session」
-                    // 的直接证据，必须打到 INFO 并带上桌面状态，
-                    // 否则现场只能看到控制端黑屏而日志一片安静。
-                    if !secure_wait_logged {
-                        secure_wait_logged = true;
-                        log::warn!(
-                            "[SECURE] 已请求 SYSTEM 采集但首帧未到，继续等待（{}）",
-                            crate::capture::uac::desktop_state()
-                        );
-                    }
-                    continue;
-                }
-                secure_wait_logged = false;
-                match crate::ipc::shmem::SosShmem::open_existing(crate::ipc::shmem::SHMEM_NAME) {
-                    Ok(shmem) => {
-                        crate::ipc::shmem::register_shmem(shmem, uac_w, uac_h);
-                        #[cfg(sos_vpx)]
-                        crate::video::set_uac_active(true);
-                        secure_ready = true;
-                        log::info!("[SECURE] SYSTEM 子进程首帧就绪 → 切换到共享内存采集");
-                    }
-                    Err(e) => {
-                        log::warn!("[SECURE] SHMEM 打开失败({}), 保持本地采集", e);
-                    }
-                }
-            } else if !uac {
-                secure_wait_logged = false;
+                #[cfg(sos_vpx)]
+                crate::video::set_uac_active(false);
             }
         }
     });

@@ -22,7 +22,7 @@ const SUBPROC_MAX_RESTART_DELAY: std::time::Duration = std::time::Duration::from
 const SUBPROC_MAX_BACKOFF_SHIFT: u32 = 5;
 
 #[cfg(windows)]
-pub fn spawn(sub_proc_handle: isize, debug: bool) {
+pub fn spawn(sub_proc_handle: isize, debug: bool, inherit: crate::app::system::SubProcessArgs) {
     if sub_proc_handle == 0 {
         return;
     }
@@ -83,10 +83,17 @@ pub fn spawn(sub_proc_handle: isize, debug: bool) {
             );
             crate::ipc::pipe::set_down_tx(pt);
 
+            // 旧的控制通道随子进程一起死了：先关掉旧实例再重建（命名管道单实例，
+            // 不关就建不出新的），否则新子进程连不上通道、会在启动阶段直接退出，
+            // 这里就变成重启循环。
+            crate::app::run::reset_control_server();
+            crate::app::run::spawn_control_server();
+
             // 启动新的 SYSTEM 子进程
             let new_handle = crate::app::system::launch_system_sub_process(
                 debug,
                 crate::ipc::shmem::uses_global_namespace(),
+                &inherit,
             );
             if new_handle == 0 {
                 log::error!("Watchdog: failed to restart sub-process, exiting");

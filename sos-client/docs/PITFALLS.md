@@ -49,6 +49,22 @@
 - **「建得出 DC」≠「抄得动像素」**：安全桌面上 `CreateDCW` 成功但 `BitBlt` 连续被拒
   (`E_ACCESSDENIED`)。所以自检要实测且多轮，采集方式要能逐档降级
   （`BitBlt` → `BitBlt|CAPTUREBLT` → `PrintWindow(桌面窗口)`），帧级连续 2 次失败才换档。
+- `CapturerGDI` 是 `CreateDCW`，**DC 绑定创建时线程所在的桌面**。SYSTEM 采集线程与
+  `video` 的采集线程各自独立，两边都必须先切到输入桌面再建采集器，顺序不能反。
+  （`video` 侧 2026-12-06 才补上，此前只有 `capture.rs` 的线程切。）
+- **不能关闭 `GetThreadDesktop()` 返回的句柄**（MSDN 明确禁止，句柄由系统拥有）。
+  只关自己 `OpenDesktop`/`OpenInputDesktop` 打开的。
+- **安全桌面上 DXGI 是可用的**（2026-12-06 实测，session 1 物理登录、锁屏 4 次）：
+  `SosSwitchToInputDesktop()` 切到 Winlogon 之后，自建 DXGI 采集器能建立并在 **107ms**
+  内出首帧（1600x900，len=5760000），全程零回退、零采集错误。所以「安全桌面只能用 GDI」
+  是错的 —— 那条旧结论来自一个 `Disconnected` 会话（**没有 framebuffer**），被误当成了
+  安全桌面的普遍属性。现在默认先试 DXGI（3 秒无帧才回 GDI）。
+  对比：同一台机器上 GDI 路径要先经历 33-43 帧 `BitBlt: 句柄无效 (0x80070006)` 才
+  「recovered」，而 DXGI 一次都没有。判据是 `session_state().may_have_surface()`：
+  `Disconnected` 才是真的没有表面，那时任何 API 都不行。
+- **「建得出 DC」≠「抄得动像素」**- **「建得出 DC」≠「抄得动像素」**：安全桌面上 `CreateDCW` 成功但 `BitBlt` 连续被拒
+  (`E_ACCESSDENIED`)。所以自检要实测且多轮，采集方式要能逐档降级
+  （`BitBlt` → `BitBlt|CAPTUREBLT` → `PrintWindow(桌面窗口)`），帧级连续 2 次失败才换档。
 - `CapturerGDI` 是 `CreateDCW`，**DC 绑定创建时线程所在的桌面**。SYSTEM 采集线程
   必须先 `SosSwitchToInputDesktop()` 再建采集器，顺序不能反。
 - **不能关闭 `GetThreadDesktop()` 返回的句柄**（MSDN 明确禁止，句柄由系统拥有）。
@@ -202,10 +218,17 @@
   现状：`session_state()` 判 `may_have_surface()`，为假时写一张 GDI 绘制的**状态图**
   进 SHMEM，让控制端看到「为什么没画面」；SYSTEM 子进程改放在**控制台会话**。
   诚实结论：RDP 连接会顶掉控制台会话，只有控制台停在登录界面（无人登录）时才稳定可采。
-- **`set_uac_active` 的唯一权威是 main 进程**，`video` 绝不能自己翻 —— 否则会在
-  SHMEM 未注册时硬失败并每 3s 刷 `SOS SHMEM not registered`。
-- `acquire_uac_capturer()` 返回的宽高**以 SHMEM 帧头为准**，不能用注册时记下的值
-  （启动时枚举可能为空，会退化成 1280x720，与真实帧不符 → I420 错位）。
+- **安全桌面画面不再经 SHMEM 中转**（2026-12-06 架构反转）：采集与编码在同一个 SYSTEM
+  子进程里，`SosShmemCapturer` / `acquire_uac_capturer()` 已删除，`video` 的采集线程直接
+  用本地采集器（DXGI 优先）抓 Winlogon 桌面。原先「主进程读 SHMEM 再编码」那条路的限制
+  （宽高以帧头为准、I420 错位）随之消失。
+- **切桌面必须切在真正采集的那个线程上**：`SetThreadDesktop` 是线程级的，`capture.rs` 与
+  `video` 的采集线程各自独立，所以两边都要在 `desktop_changed()` 为真时自行调用
+  `SosSwitchToInputDesktop()`。只在其中一个线程切，另一个线程会一直对着旧桌面（锁屏时
+  表现为 `Display::all()` 为空、退避重试）。**不要每帧切** —— 该调用不可逆。
+- **`set_uac_active` 的唯一权威是安全桌面监听线程**（`app::secure_watch`：与 CAPTURE_START/STOP
+  同一处），`video` 只读。它的作用已不是「决定要不要读 SHMEM」，而是**抑制 DXGI 重探与尺寸重查**
+  —— 桌面正在切换时去重建采集器，会拿到还挂在旧桌面上的 DC。
 - **安全桌面上必须挂起光标/位置服务**（250ms 定时查），否则每次两条
   `拒绝访问 (os error 5)`。取消订阅**不会**杀服务线程（`repeat` 的循环条件是
   `active()`），所以 `new_cursor()` / `new_pos()` 要用 `OnceLock` 全局唯一 + `SvcGuard`。

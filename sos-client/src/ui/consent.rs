@@ -207,7 +207,14 @@ fn show(peer: PeerHint) -> Decision {
 // ── 窗口实现 ──
 
 const CLASS_NAME: &str = "RustDeskSOS_Consent";
-const WINDOW_TITLE: &str = "RustDesk SOS - 远程控制请求";
+/// 窗口标题：文件传输请求不该写成「远程控制请求」。
+fn window_title(file_transfer: bool) -> &'static str {
+    if file_transfer {
+        "RustDesk SOS - 文件传输请求"
+    } else {
+        "RustDesk SOS - 远程控制请求"
+    }
+}
 const TIMER_ID: usize = 1;
 /// 倒计时刷新的定时器（与超时定时器分开，`WM_TIMER` 按 id 分流）。
 const TIMER_COUNTDOWN: usize = 2;
@@ -266,6 +273,8 @@ fn scale(v: i32, dpi: u32) -> i32 {
 
 struct DialogState {
     decided: Option<Decision>,
+    /// 这条连接是不是文件传输：定时器每秒重拼文案时要保持一致
+    file_transfer: bool,
     /// 窗口创建时刻：倒计时用它算剩余秒数，**不**另存一个终点时间
     /// （终点由 `CONSENT_TIMEOUT` 决定，只有一个来源）。
     started: std::time::Instant,
@@ -303,11 +312,19 @@ pub fn info_rows(peer: &PeerHint) -> Vec<(&'static str, String)> {
 
 /// 底部的说明文字（纯函数，单测直接打这里）。
 ///
+/// 必须按请求类型分叉：文件传输不涉及屏幕/键盘/鼠标，写成「可以查看并操作本机屏幕」
+/// 会让人以为同意了屏幕控制（实机截图发现文案与「请求类型：文件传输」自相矛盾）。
+///
 /// `seconds_left` 由窗口定时器每秒传进来，因此这行字是**倒计时**而不是固定 180。
-pub fn compose_hint(seconds_left: u64) -> String {
+pub fn compose_hint(file_transfer: bool, seconds_left: u64) -> String {
+    let action = if file_transfer {
+        "对方可以浏览本机目录并传输文件。"
+    } else {
+        "对方可以查看并操作本机屏幕、键盘与鼠标。"
+    };
     format!(
-        "点击「同意」后，对方可以查看并操作本机屏幕、键盘与鼠标。\n{} 秒内无人操作将自动拒绝。",
-        seconds_left
+        "点击「同意」后{}（{} 秒内无人操作将自动拒绝）",
+        action, seconds_left
     )
 }
 
@@ -375,7 +392,7 @@ unsafe fn run_dialog(peer: &PeerHint) -> ResultType<Decision> {
     let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
-    let title = wide(WINDOW_TITLE);
+    let title = wide(window_title(peer.file_transfer));
     let hwnd = CreateWindowExW(
         ex_style,
         PCWSTR(class.as_ptr()),
@@ -393,6 +410,7 @@ unsafe fn run_dialog(peer: &PeerHint) -> ResultType<Decision> {
 
     let state = Box::into_raw(Box::new(DialogState {
         decided: None,
+        file_transfer: peer.file_transfer,
         started: std::time::Instant::now(),
     }));
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
@@ -515,7 +533,11 @@ unsafe fn populate(
         hwnd,
         hinstance,
         w!("STATIC"),
-        "有人请求远程控制本机",
+        if peer.file_transfer {
+            "有人请求访问本机文件"
+        } else {
+            "有人请求远程控制本机"
+        },
         (WS_CHILD | WS_VISIBLE).0,
         None,
         s(PAD),
@@ -581,7 +603,7 @@ unsafe fn populate(
         hwnd,
         hinstance,
         w!("STATIC"),
-        &compose_hint(remaining_secs(Duration::ZERO)),
+        &compose_hint(peer.file_transfer, remaining_secs(Duration::ZERO)),
         (WS_CHILD | WS_VISIBLE).0,
         Some(ID_HINT),
         s(PAD),
@@ -749,7 +771,10 @@ unsafe fn refresh_countdown(hwnd: HWND) {
     if state.is_null() {
         return;
     }
-    let text = wide(&compose_hint(remaining_secs((*state).started.elapsed())));
+    let text = wide(&compose_hint(
+        (*state).file_transfer,
+        remaining_secs((*state).started.elapsed()),
+    ));
     if let Ok(hint) = GetDlgItem(Some(hwnd), ID_HINT as i32) {
         let _ = SetWindowTextW(hint, PCWSTR(text.as_ptr()));
     }
@@ -819,9 +844,24 @@ mod tests {
 
     #[test]
     fn hint_counts_down_the_remaining_seconds() {
-        let hint = compose_hint(CONSENT_TIMEOUT.as_secs());
+        let hint = compose_hint(false, CONSENT_TIMEOUT.as_secs());
         assert!(hint.contains("180 秒"), "{}", hint);
-        assert!(compose_hint(7).contains("7 秒"));
+        assert!(compose_hint(false, 7).contains("7 秒"));
+    }
+
+    /// 文件传输请求的文案不能提「屏幕 / 键盘 / 鼠标」——那是远程桌面的授权范围，
+    /// 写在文件传输弹窗里等于把授权范围说错（实机截图中「请求类型：文件传输」与
+    /// 「可以查看并操作本机屏幕」自相矛盾）。
+    #[test]
+    fn hint_matches_the_request_type() {
+        let ft = compose_hint(true, 30);
+        assert!(ft.contains("传输文件"), "{}", ft);
+        assert!(!ft.contains("屏幕"), "{}", ft);
+        assert!(!ft.contains("键盘"), "{}", ft);
+
+        let desktop = compose_hint(false, 30);
+        assert!(desktop.contains("屏幕"), "{}", desktop);
+        assert!(!desktop.contains("传输文件"), "{}", desktop);
     }
 
     /// 剩余秒数向上取整：刚弹出是 180（与 `CONSENT_TIMEOUT` 一致），

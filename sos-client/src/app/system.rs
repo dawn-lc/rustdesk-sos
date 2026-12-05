@@ -1,6 +1,8 @@
 //! SYSTEM 会话 1 特权模块
 //!
-//! SYSTEM 子进程入口：管道通信、GDI 帧捕获写 SHMEM、输入事件处理、桌面切换。
+//! SYSTEM 子进程入口。架构反转后**会话运行时**都在这里：信令/网络主循环、采集与编码、
+//! 输入注入、剪贴板、桌面切换；主进程只保留托盘/窗口/看门狗 + 控制通道服务端。
+//! 另外仍保留管道通信与 GDI 帧捕获写 SHMEM（安全桌面旧链路）。
 
 use hbb_common::ResultType;
 
@@ -199,15 +201,26 @@ pub fn log_token_info(stage: &str) {
 }
 
 /// 服务模式入口：由主进程以 SYSTEM 身份启动。
-pub fn run_service() -> ResultType<()> {
+///
+/// 会话运行时（信令 + 网络会话、采集编码、输入注入、剪贴板）都在本进程；主进程只
+/// 保留界面，两边通过双向控制通道交换「弹确认窗 / 显示设备编号」这类 UI 请求。
+///
+/// 线程模型：本函数是**同步阻塞**入口（末尾 join 采集/输入线程），网络栈因为全是
+/// async 而跑在专用线程自己的 tokio runtime 上 —— 那个线程没有活动 runtime 上下文，
+/// 建 runtime 不构成嵌套；也不依赖 `main` 的 `#[tokio::main]` worker 是否被这里的阻塞
+/// join 占住（单核机器上共用同一个 runtime 会把网络栈直接饿死）。
+///
+/// `config`：主进程透传的 CLI 配置（见 [`launch_system_sub_process`]）；子进程也会从
+/// 转发来的 argv 再解析一遍，两边拿到的是同一份。
+pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
     #[cfg(windows)]
     if !is_system_process() {
         log::info!("Non-SYSTEM process, exiting");
         return Ok(());
     }
 
-    use crate::app::constants::{CAPTURE_START_EVENT, CAPTURE_STOP_EVENT, INPUT_PIPE};
-    use crate::ipc::pipe::*;
+    use crate::app::constants::{CAPTURE_START_EVENT, CAPTURE_STOP_EVENT, CONTROL_TO_MAIN, CONTROL_TO_SUB, INPUT_PIPE};
+    use crate::ipc::pipe::{connect_pipe_client, read_message};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     log_token_info("SUB_INIT");
@@ -222,24 +235,137 @@ pub fn run_service() -> ResultType<()> {
         }
     };
 
+    // ── 控制通道（双向）：子进程 → 主进程的 UI 请求，主进程 → 决定/退出 ──
+    //
+    // 必须早于 `net::rendezvous::run` 装好单例：那条循环会在注册成功后要求主进程显示
+    // 设备编号窗、在有连接时要求弹确认窗，拿不到通道就只能静默降级（设备编号不显示、
+    // 确认退化成「只认密码」）。
+    log::info!("Connecting to control pipes: {} / {}", CONTROL_TO_MAIN, CONTROL_TO_SUB);
+    // 两条单向管道：一条写（子 → 主）、一条读（主 → 子）。不要合成一条双向管道 ——
+    // 同步句柄上「读挂起时写排不上队」，那正是之前两次卡死的成因。
+    match crate::ipc::control::ControlClient::connect(CONTROL_TO_MAIN, CONTROL_TO_SUB, 6) {
+        Some(control_client) => {
+            control_client.spawn_dispatch();
+            crate::net::rendezvous::install_control_client(Arc::clone(&control_client));
+        }
+        // 连不上只降级，不退出：net 侧把「没有通道」当「本进程没有界面可用」，退回
+        // 「只认密码」继续工作。选择退出会让看门狗进入重启循环（每轮都连不上），
+        // 受控端彻底不可用 —— 少了确认弹窗总好过完全连不上。
+        None => log::error!(
+            "Failed to connect control pipes, continuing without UI (password-only auth)"
+        ),
+    }
+
+    // ── 会话运行时装配（顺序与旧的主进程一致：硬件探测 → 采集编码 → 剪贴板 → 网络）──
+    //
+    // 硬件编码探测是后台线程，探测完成前一律按「没有硬件」走 VP9。
+    crate::video::hwenc::probe_async();
+
+    // 密码：会话运行时在本进程，而显示密码的托盘在父进程。主进程启动时按 `--password` /
+    // 临时密码决定好这一份并透传下来，本进程原样使用。
+    //
+    // 这里**不**保留旧的「连接断开后刷新临时密码」：刷新出来的新密码没法显示到父进程
+    // 的托盘上，用户照托盘念的密码就会失效（比不轮换更糟）。要恢复轮换需要一条「密码
+    // 已更新」的控制通道消息，当前的 `ControlMsg` 没有。
+    crate::app::config::set_current_password(config.password.clone());
+    log::info!(
+        "Session runtime password: {}",
+        if config.password.is_empty() {
+            "empty (not inherited? authentication will reject)"
+        } else {
+            "inherited from the main process (fixed until exit)"
+        }
+    );
+
+    // 采集/编码管线：订阅表为空，真正的线程由 `net` 侧 subscribe 后拉起。
+    crate::video::start();
+    log::info!("SOS video pipeline started ({})", crate::video::describe());
+
+    // 上游剪贴板服务 + cliprdr（OLE 文件剪贴板）。两者都是进程级全局状态，
+    // 必须在 `net::connection` 订阅之前装好。
+    log::info!("Starting upstream clipboard service...");
+    let clip_svc = librustdesk::server::clipboard_service::new("clipboard".into());
+    crate::app::config::set_clipboard_service(clip_svc);
+    #[cfg(windows)]
+    {
+        clipboard::ContextSend::enable(true);
+        if !clipboard::ContextSend::is_enabled() {
+            log::warn!("Cliprdr context initialization failed - file clipboard may not work");
+        }
+    }
+
+    // 输入事件分派：`net::connection` 把远程鼠标/键盘交给 `ipc::pipe::try_send_input`，
+    // 那条链路原本是「主进程写管道 → 子进程注入」。现在会话循环也在本进程，必须把
+    // DOWN_TX 改指本进程的分派，否则远程输入会被静默丢弃（`try_send_input` 无返回值）。
+    // 主进程那条输入管道保留：它仍是「主进程 → 子进程」方向的兜底通道。
+    let (input_tx, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    crate::ipc::pipe::set_down_tx(input_tx);
+    let input_spawned = std::thread::Builder::new()
+        .name("sos-input".into())
+        .spawn(move || {
+            while let Ok(data) = input_rx.recv() {
+                if data.len() < 5 {
+                    continue;
+                }
+                let msg_type = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                if !crate::input::dispatch(msg_type, &data[4..]) {
+                    log::warn!("[INPUT] dispatch rejected the event, dropping further input");
+                    return;
+                }
+            }
+        });
+    if let Err(e) = input_spawned {
+        log::error!("Failed to spawn input dispatch thread: {}", e);
+        return Ok(());
+    }
+    // `rendezvous::run` 的签名里要求一个密码刷新通道；本进程的密码是固定的（见上），
+    // 所以接收端直接丢掉 —— 发送方的 `let _ = tx.send(())` 静默失败正是期望的行为。
+    let (pwd_refresh_tx, _) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // 托盘在父进程里，子进程没有可发送的对象；`rendezvous::run` 目前不使用这个参数。
+    let (tray_tx, _tray_rx) = tokio::sync::mpsc::unbounded_channel::<crate::app::tray::TrayCommand>();
+
+    // 网络栈跑在自己的 runtime 上：见 `run_service` 文档里的线程模型说明。
+    let spawned = std::thread::Builder::new()
+        .name("sos-net".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("[NET] cannot build tokio runtime: {}", e);
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                if let Err(e) = crate::net::rendezvous::run(config, tray_tx, pwd_refresh_tx).await {
+                    log::error!("[NET] rendezvous service error: {}", e);
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        log::error!("Failed to spawn net thread: {}", e);
+        return Ok(());
+    }
     // 打开捕获启停命名事件（替代原 CONTROL_PIPE，统一为内核事件模型）
     let (start_event, stop_event) = unsafe {
         extern "system" {
             fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
         }
-        const SYNCHRONIZE: u32 = 0x00100000;
+        // SYNCHRONIZE 给 `WaitForMultipleObjects`，EVENT_MODIFY_STATE 给本进程的
+        // `secure_watch::SetEvent`（桌面切换信号现在由子进程自己发；只开 SYNCHRONIZE
+        // 的话 SetEvent 会一直失败）。
+        const EVENT_ACCESS: u32 = 0x00100000 | 0x0002;
         let to_wide = |s: &str| {
             s.encode_utf16()
                 .chain(std::iter::once(0))
                 .collect::<Vec<u16>>()
         };
         let se = OpenEventW(
-            SYNCHRONIZE,
+            EVENT_ACCESS,
             0,
             to_wide(&crate::ipc::shmem::scoped_name(CAPTURE_START_EVENT)).as_ptr(),
         );
         let pe = OpenEventW(
-            SYNCHRONIZE,
+            EVENT_ACCESS,
             0,
             to_wide(&crate::ipc::shmem::scoped_name(CAPTURE_STOP_EVENT)).as_ptr(),
         );
@@ -319,19 +445,61 @@ pub fn run_service() -> ResultType<()> {
         std::process::exit(0);
     });
 
-    // 捕获线程：按需 GDI 捕获
-    let cap_thread = std::thread::spawn(move || {
-        *cap_thread_handle.lock().unwrap() = Some(std::thread::current());
-        crate::capture::run(crate::ipc::shmem::SHMEM_NAME, capture_active);
-    });
+    // 安全桌面监听：桌面切换检测与 `video::set_uac_active` 都必须在本进程做（会话运行时
+    // 在这里）。它同步创建 CAPTURE_READY_EVENT，所以必须在捕获线程打开该事件之前调用。
+    crate::app::secure_watch::spawn();
+
+    // 采集不再有独立线程：采集器属于 `video` 的采集线程（与编码同进程），
+    // 原来那条「按需把 GDI 帧写进 SHMEM」的线程已随 SHMEM 帧中转一起删除。
 
     let _ = input_thread.join();
     let _ = event_thread.join();
-    let _ = cap_thread.join();
     Ok(())
 }
 
 // ── 主进程中启动 SYSTEM 子进程 ──
+
+/// 子进程必须继承的 CLI 配置。
+///
+/// 子进程会自己重新 `Cli::parse()`，但拿到的 argv 只有 `--service` 等开关；会话运行时在
+/// 它里面，连的服务器、公网密钥和密码都必须与主进程（托盘显示的那一份）一致，所以由
+/// 主进程把这几项透传下去。
+#[derive(Clone)]
+pub struct SubProcessArgs {
+    pub manager: String,
+    pub relay: String,
+    pub key: String,
+    pub password: String,
+}
+
+impl SubProcessArgs {
+    /// 拼成追加到子进程命令行的 `-m/-r/-k/-p` 片段（空值不传）。
+    fn to_cli(&self) -> String {
+        let mut out = String::new();
+        for (flag, value) in [
+            ("-m", &self.manager),
+            ("-r", &self.relay),
+            ("-k", &self.key),
+            ("-p", &self.password),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(" {} {}", flag, quote_arg(value)));
+        }
+        out
+    }
+}
+
+/// 按 `CommandLineToArgvW` 的规则给单个参数加引号。
+///
+/// 这几个值来自本机管理员自己的命令行，正常只有主机名/地址/Base64/数字，但密码可能是
+/// 任意字符串；引号必须转义，否则 argv 会错位、子进程会拿不到（或篡改）后面的密码。
+/// 反斜杠只在紧跟引号时才有特殊含义，这里产生的转义序列是 `\"`，不额外处理反斜杠。
+fn quote_arg(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\\\""))
+}
+
 
 /// 以 SYSTEM 身份启动自身副本，**优先放在控制台会话**。
 ///
@@ -346,7 +514,12 @@ pub fn run_service() -> ResultType<()> {
 /// 若主进程没能启用 `SeCreateGlobalPrivilege`，就必须让子进程留在**同一会话**
 /// 并使用会话内名字，因此要把它开关透传下去。
 ///
-pub fn launch_system_sub_process(debug: bool, global_namespace: bool) -> isize {
+/// `inherit`：会话运行时配置（服务器/公钥/密码），见 [`SubProcessArgs`]。
+pub fn launch_system_sub_process(
+    debug: bool,
+    global_namespace: bool,
+    inherit: &SubProcessArgs,
+) -> isize {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()
@@ -360,6 +533,9 @@ pub fn launch_system_sub_process(debug: bool, global_namespace: bool) -> isize {
             // 子进程据此把事件/共享内存名去掉 `Global\` 前缀（见 `crate::ipc::shmem::scoped_name`）
             args.push_str(" --no-global");
         }
+        // 会话运行时在子进程里：服务器/公钥/密码必须与主进程一致。
+        args.push_str(&inherit.to_cli());
+
         let cmd = format!("\"{}\" {}", exe, args);
         log::info!(
             "Starting SYSTEM sub-process (global_namespace={}): {}",

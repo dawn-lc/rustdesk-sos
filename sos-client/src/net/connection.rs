@@ -3,7 +3,10 @@
 //! 替代 `src/server/connection.rs`，实现精简的事件循环：
 //! 密钥交换 → 登录验证 → 视频/输入/剪贴板/文件 7 路并发
 
-use crate::app::config::SosConfig;
+use crate::{
+    app::config::SosConfig,
+    ipc::control::{ConsentOutcome, ControlMsg},
+};
 use base::protos::message::*;
 use hbb_common::protobuf::Message as ProtobufMessage;
 use hbb_common::{ResultType, Stream};
@@ -38,7 +41,16 @@ pub async fn handle(
         !config.password.is_empty()
     );
     // 有人来连了：编号的任务已经完成，收掉窗口 —— 否则它会一直压在授权弹窗前面。
-    crate::ui::device_id::close();
+    // 窗口在主进程的用户桌面上，子进程只能发请求让它收。
+    match crate::net::rendezvous::control_client() {
+        Some(client) => {
+            if !client.send(&ControlMsg::CloseDeviceId) {
+                log::warn!("[CTRL] failed to send CloseDeviceId");
+            }
+        }
+        // 缺通道属于装配问题（安装点已告警），这条路径每个入站连接都会走，不刷日志
+        None => log::trace!("[CTRL] no control channel, cannot close the device id window"),
+    }
 
     // 检查登录频率限制
     let wait = check_login_rate_limit(&addr_str);
@@ -239,9 +251,17 @@ pub async fn handle(
 
     if is_file_transfer {
         log::info!("File transfer connection detected");
-        // 上游 behavior: 不主动发送初始目录列表，等待客户端 ReadDir 请求
-        // 客户端打开文件传输 UI 后会自动发送 ReadDir，我们在 handle_incoming_message 中即时响应
-        let result = run_file_transfer_loop(stream).await;
+        // 控制端可以在登录请求里指定初始目录（「在文件夹上右键 → 传输文件」）。
+        // 旧注释声称「上游不主动发送初始目录列表，等客户端自己发 ReadDir」，这是错的：
+        // 上游授权后立刻 `read_dir(dir, show_hidden)`（`server/connection.rs:2283`）。
+        // 不主动发就把这个字段丢了，控制端只能停在默认位置。
+        let (ft_dir, ft_show_hidden) = match authorized_req.union.as_ref() {
+            Some(base::message_proto::login_request::Union::FileTransfer(ft)) => {
+                (ft.dir.clone(), ft.show_hidden)
+            }
+            _ => (String::new(), false),
+        };
+        let result = run_file_transfer_loop(stream, ft_dir, ft_show_hidden).await;
         log::info!("Connection closed");
         if let Some(tx) = pwd_refresh_tx {
             let _ = tx.send(());
@@ -558,6 +578,9 @@ fn local_user_can_approve() -> bool {
 /// 返回 `Some(req)` = 已授权（`req` 是**触发授权的那条** LoginRequest：点「同意」
 /// 时是 `seed`，输对密码时是那条新请求）；返回 `None` = 拒绝 / 超时 / 控制端断开，
 /// 连接该做的事（发不接受原因、记失败次数）都已做完，调用方直接结束。
+///
+/// 弹窗本身现在由**主进程**创建（子进程没有用户桌面，见 `crate::ipc::control`），
+/// 这里只负责通过控制通道请求并等答复。
 async fn wait_for_local_approval(
     stream: &mut Stream,
     addr: &str,
@@ -570,42 +593,71 @@ async fn wait_for_local_approval(
     // 等待期就成了不限次数的在线爆破窗口。
     login_attempts: &mut u32,
 ) -> ResultType<Approval> {
-    let hint = crate::ui::consent::PeerHint {
-        id: seed.my_id.clone(),
-        // 新客户端带 `my_name`；旧客户端只有 `username`（主机名/账号）
-        name: if seed.my_name.is_empty() {
-            seed.username.clone()
-        } else {
-            seed.my_name.clone()
-        },
-        platform: seed.my_platform.clone(),
-        addr: addr.to_string(),
-        file_transfer: seed.has_file_transfer(),
+    // 没有控制通道 = 本进程没有任何界面可用。旧 `Decision::Unavailable` 的语义：
+    // 弹窗只是密码的**替代**路径，所以要退回「只认密码」，不能把连接挡在门外。
+    let Some(client) = crate::net::rendezvous::control_client().cloned() else {
+        log::warn!(
+            "[AUTH] no control channel, cannot ask the local user: conn_id={} (falling back to password-only auth)",
+            conn_id
+        );
+        return Ok(Approval::NoDialog);
     };
 
-    let mut dialog = Box::pin(crate::ui::consent::confirm(hint));
-    // 控制端是否已断开。断开后不再发保活，但仍然等弹窗收场（`cancel_pending`
+    let hint_id = seed.my_id.clone();
+    // 新客户端带 `my_name`；旧客户端只有 `username`（主机名/账号）
+    let hint_name = if seed.my_name.is_empty() {
+        seed.username.clone()
+    } else {
+        seed.my_name.clone()
+    };
+    let hint_platform = seed.my_platform.clone();
+    let hint_addr = addr.to_string();
+    let file_transfer = seed.has_file_transfer();
+
+    // `request_consent` 内部是 `recv_timeout`，会阻塞调用线程，所以只能放阻塞池，
+    // 不能在 async 上下文里直接调。
+    let cancel = std::sync::Arc::clone(&client);
+    let mut request = Box::pin(tokio::task::spawn_blocking(move || {
+        client.request_consent(
+            &hint_id,
+            &hint_name,
+            &hint_platform,
+            &hint_addr,
+            file_transfer,
+            crate::ui::consent::CONSENT_TIMEOUT,
+        )
+    }));
+
+    // 让主进程收掉还没答的那次弹窗。**必须显式发**：窗口在主进程手里，子进程自己
+    // 收不掉；不收的话它会一直占着 `ui::consent` 的 GATE，后续连接全被 Busy 拒掉。
+    let cancel_pending = || {
+        if !cancel.send(&ControlMsg::ConsentCancel) {
+            log::warn!("[CTRL] failed to send ConsentCancel, conn_id={}", conn_id);
+        }
+    };
+
+    // 控制端是否已断开。断开后不再发保活，但仍然等这次请求收场（`cancel_pending`
     // 会让它立刻返回），避免把阻塞任务丢在后台。
     let mut peer_gone = false;
 
-    // 一次 select 的产出：控制端来了数据 / 本机用户给了决定
+    // 一次 select 的产出：控制端来了数据 / 主进程回了答复
     enum Step {
         Msg(Option<std::result::Result<hbb_common::bytes::BytesMut, std::io::Error>>),
-        Decided(crate::ui::consent::Decision),
+        Decided(std::result::Result<Option<ConsentOutcome>, tokio::task::JoinError>),
     }
 
-    let decision = loop {
+    let answer = loop {
         // 超时时长就是保活间隔：`next_timeout` 返回 None 即到了该发保活的时候。
         // 这样不需要额外的 interval future，也就不会和 stream 的可变借用打架。
         let step = tokio::select! {
             msg = stream.next_timeout(crate::ui::consent::WAIT_REFRESH.as_millis() as u64) => {
                 Step::Msg(msg)
             }
-            decided = &mut dialog => Step::Decided(decided),
+            answered = &mut request => Step::Decided(answered),
         };
 
         match step {
-            Step::Decided(decision) => break decision,
+            Step::Decided(answered) => break answered,
             Step::Msg(Some(Ok(data))) => {
                 // 控制端可能在它的密码输入框里输对了密码 —— 那时无需本机用户再点。
                 if let Ok(msg) = Message::parse_from_bytes(&data) {
@@ -618,7 +670,7 @@ async fn wait_for_local_approval(
                                 "[AUTH] password accepted while waiting for local approval, conn_id={}",
                                 conn_id
                             );
-                            crate::ui::consent::cancel_pending();
+                            cancel_pending();
                             return Ok(Approval::Authorized(req.clone()));
                         }
                         // 输错了必须回 `Wrong Password`。控制端这时正停在它自己的
@@ -636,7 +688,7 @@ async fn wait_for_local_approval(
                                 "Too many login attempts from {} while waiting for approval, closing",
                                 addr
                             );
-                            crate::ui::consent::cancel_pending();
+                            cancel_pending();
                             send_close_reason(stream, LOGIN_MSG_PASSWORD_WRONG).await;
                             return Ok(Approval::Denied);
                         }
@@ -651,7 +703,7 @@ async fn wait_for_local_approval(
                     conn_id
                 );
                 peer_gone = true;
-                crate::ui::consent::cancel_pending();
+                cancel_pending();
             }
             Step::Msg(None) => {
                 // 这一片静默到期：喂一个保活包，顺便探测控制端是否还活着。
@@ -661,7 +713,7 @@ async fn wait_for_local_approval(
                         conn_id
                     );
                     peer_gone = true;
-                    crate::ui::consent::cancel_pending();
+                    cancel_pending();
                 }
             }
         }
@@ -671,30 +723,45 @@ async fn wait_for_local_approval(
         return Ok(Approval::Denied);
     }
 
-    if decision.is_accepted() {
-        return Ok(Approval::Authorized(seed.clone()));
-    }
+    let answer = match answer {
+        Ok(answer) => answer,
+        // 阻塞请求 panic / 被取消：与「弹窗建不出来」同类，宁可退回只认密码，
+        // 也不要在确认这条路径上凭一次没完成的询问放行。
+        Err(e) => {
+            log::error!("[CONSENT] approval request failed: {}", e);
+            return Ok(Approval::NoDialog);
+        }
+    };
 
-    if matches!(decision, crate::ui::consent::Decision::Unavailable) {
-        log::warn!(
-            "[AUTH] approval dialog could not be shown: conn_id={} addr={} (falling back \
-             to password-only auth)",
-            conn_id,
-            addr
-        );
-        return Ok(Approval::NoDialog);
+    match answer {
+        Some(ConsentOutcome::Accepted) => Ok(Approval::Authorized(seed.clone())),
+        // 主进程建不出弹窗（锁屏 / 无交互桌面 / win32 失败）：**不是拒绝**。
+        Some(ConsentOutcome::Unavailable) => {
+            log::warn!(
+                "[AUTH] approval dialog could not be shown: conn_id={} addr={} (falling back \
+                 to password-only auth)",
+                conn_id,
+                addr
+            );
+            Ok(Approval::NoDialog)
+        }
+        // 拒绝 / 收到撤回后的收场；`None` = 等满 `CONSENT_TIMEOUT` 或通道中途断了。
+        // 两者都不放行，且都要记一次失败，否则「拒绝」能被无成本地重连反复触发。
+        other => {
+            log::warn!(
+                "[AUTH] not approved by the local user: conn_id={} addr={} ({})",
+                conn_id,
+                addr,
+                match other {
+                    Some(_) => "rejected",
+                    None => "timed out or control channel lost",
+                }
+            );
+            record_login_failure(addr);
+            send_close_reason(stream, "").await;
+            Ok(Approval::Denied)
+        }
     }
-
-    log::warn!(
-        "[AUTH] not approved by the local user: conn_id={} addr={} decision={:?}",
-        conn_id,
-        addr,
-        decision
-    );
-    // 记一次失败：否则「拒绝」可以被无成本地重连反复触发
-    record_login_failure(addr);
-    send_close_reason(stream, "").await;
-    Ok(Approval::Denied)
 }
 
 
@@ -1819,12 +1886,12 @@ async fn run_service_loop(
                     send_close_reason_conn(&mut conn, "File send error").await;
                     break;
                 }
-            }
-
-            // 文件传输 send job 轮询
-            _ = sleep(if file_transfer.has_send_jobs() { Duration::from_millis(10) } else { Duration::from_secs(1) }) => {
+                // 事件驱动的续读：刚写完一块就接着读下一块，不需要定时器。
+                // 读空（等控制端确认）时 `poll_send_jobs` 自然不产出，之后对方的
+                // `SendConfirm` 到达会经 `handle_action` 再踢一次。
                 file_transfer.poll_send_jobs().await;
             }
+
 
             // 光标/位置服务挂起状态（判据便宜：桌面句柄比较 + 一次 WTS 查询）
             _ = cursor_timer.tick() => {
@@ -1906,12 +1973,19 @@ async fn run_service_loop(
 }
 
 /// 文件传输专用循环（不启动视频/剪贴板服务）
-async fn run_file_transfer_loop(stream: Stream) -> ResultType<()> {
-    use tokio::time::{sleep, Duration};
+async fn run_file_transfer_loop(
+    stream: Stream,
+    initial_dir: String,
+    initial_show_hidden: bool,
+) -> ResultType<()> {
+    use tokio::time::Duration;
 
     let (ft_tx, mut ft_rx) =
         tokio::sync::mpsc::unbounded_channel::<base::message_proto::Message>();
     let mut file_transfer = crate::net::file_transfer::FileTransferHandler::new(ft_tx);
+    // 主动下发初始目录列表（理由见调用点注释）。响应走 response_tx → ft_rx，
+    // 由下面的 select 送出去。
+    file_transfer.announce_initial_dir(&initial_dir, initial_show_hidden);
     let mut keepalive_timer = tokio::time::interval(Duration::from_secs(10));
 
     // 文件块发送同样可能阻塞，统一走拆分后的写任务
@@ -1945,8 +2019,7 @@ async fn run_file_transfer_loop(stream: Stream) -> ResultType<()> {
                     log::error!("Failed to send file response: {}", e);
                     break;
                 }
-            }
-            _ = sleep(if file_transfer.has_send_jobs() { Duration::from_millis(10) } else { Duration::from_secs(1) }) => {
+                // 事件驱动的续读，理由同主会话循环：每写完一块立刻读下一块。
                 file_transfer.poll_send_jobs().await;
             }
             _ = keepalive_timer.tick() => {
@@ -2308,6 +2381,76 @@ async fn handle_incoming_message(
             log::info!("Switch display requested: #{}", idx);
             session.switch_display(idx);
         }
+        // 控制端指定的「自适应帧率上限」（Misc::auto_adjust_fps）。
+        // 语义与上游 `video_qos::user_auto_adjust_fps` 一致：只压不抬，越界忽略。
+        if let Some(misc::Union::AutoAdjustFps(fps)) = &misc.union {
+            log::info!("[QOS] auto_adjust_fps from conn #{}: {}", conn_id, fps);
+            crate::video::qos::with(|q| q.set_auto_adjust_fps(conn_id, *fps));
+        }
+        // `full_speed_fps` 自 1.x 起已废弃（全仓只有 proto 里的字段声明，上游也不处理）。
+        // 历史上它的含义是「按这个帧率全速跑、别自适应降」，正好等价于固定帧率，
+        // 所以按 `custom_fps` 处理；打一条日志以便和 auto_adjust_fps 区分开。
+        if let Some(misc::Union::FullSpeedFps(fps)) = &misc.union {
+            if *fps > 0 {
+                log::info!(
+                    "[QOS] deprecated full_speed_fps={} from conn #{}, pinning fps",
+                    fps, conn_id
+                );
+                crate::video::qos::with(|q| q.set_custom_fps(conn_id, *fps));
+            }
+        }
+        // 控制端要求调整订阅的显示器集合（Misc::capture_displays）。
+        //
+        // SOS 一条连接只看一块屏（`session.switch_display`），没有上游那种「同一条连接
+        // 同时订阅多块屏」的模型，所以这里取 `set`（其次 `add`）里第一个有效索引当作
+        // 要看的屏；`sub` 在单屏模型下没有可减的东西，忽略。
+        if let Some(misc::Union::CaptureDisplays(cd)) = &misc.union {
+            let wanted = if !cd.set.is_empty() {
+                cd.set.first()
+            } else {
+                cd.add.first()
+            };
+            match wanted {
+                Some(idx) if *idx >= 0 => {
+                    let count = crate::video::list_displays().map(|d| d.len()).unwrap_or(0);
+                    if (*idx as usize) < count {
+                        log::info!("[VIDEO] capture_displays -> display #{}", idx);
+                        session.switch_display(*idx as usize);
+                    } else {
+                        log::warn!(
+                            "[VIDEO] capture_displays ignored: display #{} out of range (count={})",
+                            idx, count
+                        );
+                    }
+                }
+                _ => log::debug!("[VIDEO] capture_displays with no usable index, ignored"),
+            }
+        }
+        // 控制端跟随「当前显示器」（多屏时鼠标所在那块）。单屏模型下就是切过去。
+        if let Some(misc::Union::FollowCurrentDisplay(idx)) = &misc.union {
+            if *idx >= 0 {
+                let count = crate::video::list_displays().map(|d| d.len()).unwrap_or(0);
+                if (*idx as usize) < count {
+                    log::info!("[VIDEO] follow_current_display -> #{}", idx);
+                    session.switch_display(*idx as usize);
+                }
+            }
+        }
+        // 跨会话切换（Misc::selected_sid）需要「同一台机器多登录会话之间搬移会话」，
+        // SOS 是单会话受控端，没有那条 IPC 通路，明确声明不支持而不是静默忽略。
+        if let Some(misc::Union::SelectedSid(sid)) = &misc.union {
+            log::warn!(
+                "[SECURE] selected_sid={} ignored: SOS does not support session switching",
+                sid
+            );
+        }
+        // 重启受控端设备：高危操作，且 SOS 没有驻留/自启能力，重启后无法自动回连，
+        // 等于永久失联。明确拒绝并告知原因，不做静默忽略。
+        if let Some(misc::Union::RestartRemoteDevice(_)) = &misc.union {
+            log::warn!(
+                "[SECURE] restart_remote_device refused: SOS has no persistence/autostart, restarting would lose the device"
+            );
+        }
         // 分辨率变更请求（ChangeResolution 已废弃但仍需兼容；ChangeDisplayResolution 1.2.4+）
         if misc.has_change_resolution() {
             let r = misc.change_resolution();
@@ -2322,8 +2465,11 @@ async fn handle_incoming_message(
             );
         }
     } else if msg.has_file_action() {
-        file_transfer.handle_action(msg.file_action());
-        // 响应由 tokio mpsc channel 经 select! 中 ft_rx.recv() 异步发送
+        file_transfer.handle_action(msg.file_action()).await;
+        // 响应由 tokio mpsc channel 经 select! 中 ft_rx.recv() 异步发送。
+        // 新任务（Send/Receive）或确认（SendConfirm）到达时踢一次，把首块/续块读出来；
+        // 之后由「发完一块续读下一块」的链式推进接管，不再需要任何定时器。
+        file_transfer.poll_send_jobs().await;
     } else if msg.has_file_response() {
         use base::message_proto::file_response;
         let resp = msg.file_response();

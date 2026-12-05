@@ -36,6 +36,44 @@ fn resolve_relay_candidates(config: &SosConfig, provided: &str) -> Vec<String> {
     list
 }
 
+/// 主进程 ↔ 子进程的控制通道（界面请求）。整个进程只有一条。
+///
+/// 用进程级单例而不是加函数参数：`connection::handle` 有四个入口（TCP 打洞 / 中继 /
+/// KCP / WebRTC），逐个透传会把这条通道穿进多层转发函数；而它本来就是「本进程连主
+/// 进程的那条线」，全进程共用一条。只在启动时写一次，读侧无锁。
+static CONTROL_CLIENT: std::sync::OnceLock<std::sync::Arc<crate::ipc::control::ControlClient>> =
+    std::sync::OnceLock::new();
+
+/// 安装控制通道。由 `app::system` 在起 `run()` 之前调用一次。
+///
+/// 重复调用只保留第一个：通道是进程级的，换掉会让已经启动的会话与主进程失联。
+pub fn install_control_client(client: std::sync::Arc<crate::ipc::control::ControlClient>) {
+    if CONTROL_CLIENT.set(client).is_err() {
+        log::warn!("[CTRL] control client already installed, keeping the existing one");
+    }
+}
+
+/// 取控制通道。未安装时返回 `None`，调用方按「没有界面可用」处理（**不能**当拒绝）。
+pub(crate) fn control_client() -> Option<&'static std::sync::Arc<crate::ipc::control::ControlClient>> {
+    CONTROL_CLIENT.get()
+}
+
+/// 让主进程弹出设备编号窗。
+///
+/// 编号窗要摆到用户桌面上，只有主进程建得出来，子进程只能发请求。注册成功后的每次
+/// 心跳都会走到这里（`ui::device_id` 自己保证只弹一次），所以缺通道时只记 trace。
+fn show_device_id() {
+    let id = crate::app::config::RegistryConfig::get_id();
+    match control_client() {
+        Some(client) => {
+            if !client.send(&crate::ipc::control::ControlMsg::ShowDeviceId { id }) {
+                log::warn!("[CTRL] failed to send ShowDeviceId");
+            }
+        }
+        None => log::trace!("[CTRL] no control channel, cannot show the device id window"),
+    }
+}
+
 /// 运行信令注册与连接接入循环
 ///
 /// 连接到信令服务器 → 注册设备 ID → 公钥注册 → 持续监听 PunchHole/RequestRelay
@@ -256,7 +294,7 @@ async fn handle_rendezvous_message(
                 // 已注册上管理服务器：编号此刻是最终的，直接摆到用户面前。
                 // 首次运行时服务端会先要 RegisterPk（见下面的分支），那条路径
                 // 可能在 UUID_MISMATCH 里改号，所以这里不显示。
-                crate::ui::device_id::show(&crate::app::config::RegistryConfig::get_id());
+                show_device_id();
             }
             if rpr.request_pk {
                 log::info!("信令服务器请求 RegisterPk（公钥注册）");
@@ -276,7 +314,7 @@ async fn handle_rendezvous_message(
                 register_pk_response::Result::OK => {
                     crate::app::config::RegistryConfig::set_key_confirmed(true);
                     log::info!("公钥注册成功");
-                    crate::ui::device_id::show(&crate::app::config::RegistryConfig::get_id());
+                    show_device_id();
                 }
                 register_pk_response::Result::UUID_MISMATCH => {
                     log::warn!("UUID_MISMATCH，设备身份冲突，更换 ID 后重新注册");

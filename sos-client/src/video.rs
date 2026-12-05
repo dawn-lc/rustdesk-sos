@@ -231,10 +231,13 @@ const REBUILD_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DEMOTE_SETTLE_DELAY: Duration = Duration::from_millis(200);
 
 static UAC_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// 由 `main` 的桌面切换监听线程设置，`video` 的采集循环每秒兜底复核一次。
+/// 由安全桌面监听线程（`app` 侧，与 `capture::run` 的启停信号同一处）设置，
+/// 采集循环只读：本线程只在重建前把自己的桌面切到输入桌面（见 `capture_loop`），
+/// 状态标志抢先翻会在切换完成前触发重建，建出来的采集器还挂在旧桌面上。
 ///
-/// 语义是「当前处于安全桌面（锁屏 / UAC）」，此时画面来自 SYSTEM 子进程
-/// 写入的共享内存，而不是本地采集。
+/// 语义是「当前处于安全桌面（锁屏 / UAC）」。采集与编码现在同在 SYSTEM 子进程，
+/// 安全桌面也由本地采集器直接抓，所以它只用于抑制 DXGI 重探与显示器尺寸重查
+/// —— 安全桌面上这两类枚举的结果都不可信。
 pub fn set_uac_active(active: bool) {
     if UAC_ACTIVE.swap(active, Ordering::SeqCst) != active {
         log::info!("[VIDEO] secure desktop active = {}", active);
@@ -452,17 +455,9 @@ fn capture_loop(display: usize) {
         if last_uac_check.elapsed() >= UAC_CHECK_INTERVAL {
             last_uac_check = Instant::now();
             let chk = Instant::now();
-            // 安全桌面状态**只由 main 的 watcher 线程维护**，这里绝不能
-            // 自己 set_uac_active()。原因：main 那个线程同时负责
-            // SetEvent(CAPTURE_START) → 等 SYSTEM 子进程首帧 → 注册 SHMEM，
-            // 是一个有先后依赖的序列；video 线程先把它翻成 true 的话，
-            // `CaptureState::new` 会走 `acquire_uac_capturer()` 并硬失败。
-            //
-            // 现场日志就是这种死循环：连接建立后 20 秒里每 3 秒一条
-            // `[VIDEO] display #0 failed to create capturer/encoder:
-            //  SOS SHMEM not registered`，而真正的首次
-            // `set_uac_active(true)` 直到客户端断开后才发生 ——
-            // 控制端全程黑屏。
+            // 安全桌面状态**只由监听线程维护**，这里绝不能自己 set_uac_active()：
+            // 本线程只负责在重建前把自己的桌面切过去（见步骤 3），状态标志抢先翻
+            // 会在切换完成前触发重建，建出来的采集器还挂在旧桌面上。
             if librustdesk::platform::windows::desktop_changed() && !is_uac_active() {
                 request_refresh();
             }
@@ -478,6 +473,23 @@ fn capture_loop(display: usize) {
             stale_pending = false;
             // 重建时给远方一点时间回到可捕获状态（比如刚退出 UAC）
             std::thread::sleep(REBUILD_SETTLE_DELAY);
+            // 屏幕 DC / DXGI output 绑定在**建采集器时该线程所在的桌面**上，
+            // 所以先切桌面再建：安全桌面（锁屏 / UAC）下本线程也要抓 Winlogon 的
+            // 画面。`SetThreadDesktop` 线程级且不可逆，只在真的换了桌面时切一次，
+            // 不能每帧都切。
+            if librustdesk::platform::windows::desktop_changed() {
+                log::info!(
+                    "[VIDEO] display #{} Switching capture thread to input desktop...",
+                    display
+                );
+                let switched = crate::capture::switch_to_input_desktop();
+                log::info!(
+                    "[VIDEO] display #{} SosSwitchToInputDesktop returned {} ({})",
+                    display,
+                    switched,
+                    crate::capture::uac::desktop_state()
+                );
+            }
             match CaptureState::new(display) {
                 Ok(s) => {
                     cur_kbps = s.initial_bitrate;
@@ -551,9 +563,9 @@ fn capture_loop(display: usize) {
                             e
                         );
                     }
-                    // 退避期间分片睡眠：一旦收到刷新请求（例如安全桌面的
-                    // SYSTEM 首帧就绪、`set_uac_active(true)`）立刻重建，
-                    // 不必等满 5 秒的退避窗口 —— 那 5 秒控制端是完全黑屏。
+                    // 退避期间分片睡眠：一旦收到刷新请求（例如安全桌面切换时
+                    // `set_uac_active()` 发出的刷新）立刻重建，不必等满 5 秒的
+                    // 退避窗口 —— 那 5 秒控制端是完全黑屏。
                     let deadline = Instant::now() + rebuild_backoff;
                     while Instant::now() < deadline {
                         if take_refresh(display) {
@@ -569,8 +581,8 @@ fn capture_loop(display: usize) {
 
         // 3.1 曾降档时定期试探更高档（环境可能已恢复）
         //
-        // UAC 模式下必须整个跳过：此时采集器是 SYSTEM 子进程送来的共享内存帧，
-        // 与显示后端无关。
+        // 安全桌面上必须整个跳过：此时显示器枚举与 DXGI 都不可信，探测只会白跑
+        // 并刷日志；桌面切回来时 `set_uac_active(false)` 已经请求重建，不靠它恢复。
         //
         // RDP 会话下也要跳过：Windows 在远程会话里根本不提供 Desktop Duplication，
         // 探测必然失败，唯一效果是每 30/60/120…s 白跑一次 ~170ms 的 DXGI 初始化，
@@ -690,7 +702,9 @@ fn capture_loop(display: usize) {
             last_display_check = Instant::now();
             let chk = Instant::now();
             let mut detected: Option<Option<(usize, usize)>> = None;
-            if !is_uac_active() {
+            // 安全桌面那份采集状态用的是固定名（见 [`SECURE_DISPLAY_NAME`]），按名字
+            // 查不到设备，查一次只会白跑枚举并每秒刷一条 warn。
+            if !is_uac_active() && st.display_name != SECURE_DISPLAY_NAME {
                 // 按**当前采集的这块屏**的名字查询，而不是主显示器的 SM_CXSCREEN。
                 // 多显示器下两者不是一回事：改副屏分辨率时旧实现检测不到变化，
                 // 编码器尺寸会一直停在旧值。
@@ -1305,6 +1319,13 @@ impl ActiveEncoder {
 
 // ── 捕获状态 ──
 
+/// 安全桌面（枚举不到显示器）时给采集状态用的固定显示名。
+///
+/// 安全桌面上没有真实设备名，但 QoS 按屏聚合同样以这个名字为键：用空串或每次
+/// 现取的名字，会让同一条链路的状态在锁屏/解锁之间丢失或抖动。固定串保证
+/// 这段时间内键不变，控制端看到的显示名也稳定。
+const SECURE_DISPLAY_NAME: &str = "SECURE";
+
 struct CaptureState {
     capturer: Box<dyn TraitCapturer>,
     capturer_name: &'static str,
@@ -1312,7 +1333,7 @@ struct CaptureState {
     width: usize,
     height: usize,
     display_name: String,
-    /// 显示器索引（`scrap::Display::all()` 的顺序）。UAC 帧没有显示器，记为 0。
+    /// 显示器索引（`scrap::Display::all()` 的顺序）。
     display_index: usize,
     /// 显示器在虚拟桌面中的原点（多显示器下非 (0,0)）
     display_origin: (i32, i32),
@@ -1329,46 +1350,56 @@ impl CaptureState {
     ///
     /// `slot` 是管线标识（也是 `SwitchDisplay.display` 的取值）；
     /// 显示器被拔掉时回退到 #0，而不是让这条管线永久失败。
+    ///
+    /// 安全桌面同样走本地采集器：采集与编码现在同在 SYSTEM 子进程，不再需要
+    /// 「子进程写 SHMEM → 这里读出来编码」这一层中转。
     fn new(slot: usize) -> ResultType<Self> {
-        let uac = is_uac_active();
-
-        // UAC 安全桌面：使用 SYSTEM 子进程通过共享内存送来的帧
-        let (capturer, width, height, display_name, name, idx, origin): (
-            Box<dyn TraitCapturer>,
-            usize,
-            usize,
-            String,
-            &'static str,
-            usize,
-            (i32, i32),
-        ) = if uac {
-            let (shmem, w, h) = crate::ipc::shmem::acquire_uac_capturer()?;
+        let list = list_displays().unwrap_or_else(|e| {
+            log::warn!("[VIDEO] display #{} enumerate failed: {}", slot, e);
+            Vec::new()
+        });
+        // 安全桌面上枚举不到显示器（`Display::all()` 常为空/失败）。这时没有
+        // 「第几块屏」可言，退回 `capture` 的「当前桌面直接建」路径：它先试 DXGI、
+        // 再退不依赖枚举的 GDI primary。复用而不是在 video 里另写一套降级，是为了
+        // 让采集器选择策略（含 `FORCE_GDI`）全进程只有一份 —— 同一次安全桌面里
+        // 一处已判定 DXGI 出不了帧，另一处不该再撞一次。
+        let (capturer, width, height, name, display_name, idx, origin) = if list.is_empty() {
+            let (capturer, mut width, mut height, is_dxgi) =
+                crate::capture::build_on_current_desktop()
+                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+            if width == 0 || height == 0 {
+                // 采集器自报尺寸不该是 0；真为 0 就用会话显示模式兜底 ——
+                // 编码器尺寸为 0 会让 I420 转换直接失败。
+                if let Some((w, h)) = crate::capture::display::primary_size() {
+                    width = w;
+                    height = h;
+                }
+            }
+            if width == 0 || height == 0 {
+                anyhow::bail!("no display available");
+            }
             (
-                shmem,
-                w,
-                h,
-                "UAC".to_string(),
-                "shmem(GDI/SYSTEM)",
+                capturer,
+                width,
+                height,
+                if is_dxgi { "dxgi(sos)" } else { "gdi(sos)" },
+                SECURE_DISPLAY_NAME.to_string(),
                 0,
                 (0, 0),
             )
         } else {
-            let list = list_displays()?;
-            if list.is_empty() {
-                anyhow::bail!("no display available");
-            }
             // 只回退到 #0，**不**跨屏借用：两块屏尺寸可能完全不同，
             // 把 #1 的帧当成 #0 发给控制端会让坐标系彻底错位。
             let target = crate::capture::display::resolve_and_log(slot as i32, list.len())
                 .ok_or_else(|| anyhow::anyhow!("no display available"))?;
-            let (idx, w, h, dname, ox, oy) = list[target].clone();
+            let (idx, width, height, display_name, ox, oy) = list[target].clone();
             let mut displays = Display::all()?;
             if idx >= displays.len() {
                 anyhow::bail!("display #{} vanished while enumerating", idx);
             }
             let display = displays.remove(idx);
-            let (capturer, tag) = create_capturer(slot, &display)?;
-            (capturer, w, h, dname, tag, idx, (ox, oy))
+            let (capturer, name) = create_capturer(slot, &display)?;
+            (capturer, width, height, name, display_name, idx, (ox, oy))
         };
 
         let codec = current_codec_for(slot);

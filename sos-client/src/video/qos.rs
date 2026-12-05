@@ -193,6 +193,12 @@ struct Conn {
     custom: bool,
     /// 该连接自己的自适应帧率
     want_fps: u32,
+    /// 控制端给的**自适应帧率上限**（`Misc::auto_adjust_fps`）。
+    ///
+    /// 与 `custom_fps` 的区别：`custom_fps` 是用户想要的目标帧率（会把自适应整个锁死），
+    /// 这个是「允许 QoS 自适应，但别超过 N」。上游 `video_qos` 同样是把它当上限钳制
+    /// （`fps == 0 || auto_adjust_fps < fps` 时取 `auto_adjust_fps`）。
+    auto_adjust_fps: Option<u32>,
     /// 该连接连续判定饱和的样本数
     bad_samples: u32,
     /// 最近一次上报的 RTT（诊断用）
@@ -219,9 +225,12 @@ impl Conn {
 
     /// 该连接当前需要的帧率（自适应值再受自己的上限约束）
     fn fps(&self) -> u32 {
-        self.want_fps
-            .min(self.target_fps())
-            .clamp(MIN_FPS, MAX_FPS)
+        let mut fps = self.want_fps.min(self.target_fps());
+        // 控制端另给的自适应上限：只压不抬（抬由 `want_fps` 自己长上去）。
+        if let Some(cap) = self.auto_adjust_fps {
+            fps = fps.min(cap);
+        }
+        fps.clamp(MIN_FPS, MAX_FPS)
     }
 
     /// 该连接要求的画质比（未设置时取默认档）
@@ -348,6 +357,21 @@ impl SosQos {
     }
 
     /// 控制端切换画质（传入协议里的 `ImageQuality` 原始值）
+    /// 设置该连接的自适应帧率上限（`Misc::auto_adjust_fps`）。
+    ///
+    /// 与上游 `video_qos::user_auto_adjust_fps` 一致：越界值直接忽略（不改现状），
+    /// 因为历史版本控制端会用 0 表示「没意见」。
+    pub fn set_auto_adjust_fps(&mut self, id: i32, fps: u32) {
+        if fps < MIN_FPS || fps > MAX_FPS {
+            return;
+        }
+        if let Some(c) = self.conns.get_mut(&id) {
+            c.auto_adjust_fps = Some(fps);
+            // 上限变了要立刻生效：自适应值可能还停在更高的位置。
+            c.want_fps = c.want_fps.min(fps);
+            log::info!("[QOS] conn #{} auto-adjust fps cap -> {}", id, fps);
+        }
+    }
     pub fn set_image_quality(&mut self, id: i32, image_quality: i32) {
         let Some(r) = ratio_of_image_quality(image_quality) else {
             return;
