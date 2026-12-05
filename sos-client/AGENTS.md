@@ -16,6 +16,7 @@
 | 本文件 | 改代码前必须知道的**规则**：硬约束、目录/模块地图、构建发布、上游依赖、架构要点、日志字段、测试与提交规范 |
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / CPU / 环境事实。**动手前先读对应主题** |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 刻意留下的行为与系统级限制，**不要当 bug 修** |
+| [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) | 文件传输**契约对照表**：每个 FileAction / FileResponse 的上游处理与回包、任务生命周期顺序约束、泵的驱动方式、已知偏差。**改 `net/file_transfer.rs` 前先读** |
 | [`README.md`](README.md) | 面向人的构建 / 运行 / 部署说明 |
 | [`docs/BUILD.md`](docs/BUILD.md) | 可复现构建：全新 Windows 前置、`doctor` / `deps` / 参数、vcpkg baseline、CI、故障排查 |
 
