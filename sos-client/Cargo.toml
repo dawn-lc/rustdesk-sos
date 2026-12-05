@@ -103,6 +103,8 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media",
+    # 抓屏期间阻止显示器休眠（SetThreadExecutionState）
+    "Win32_System_Power",
 ] }
 
 # 异步运行时

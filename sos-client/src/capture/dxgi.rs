@@ -37,7 +37,11 @@
 //! - 显式把 HRESULT 映射成语义正确的 `io::ErrorKind`，让上层能区分
 //!   「无新帧」「可恢复」「本机不支持」；
 //! - 屏幕旋转（非 IDENTITY）时直接拒绝创建，由上层降级到 GDI，
-//!   避免在这里引入 CPU 旋转的额外全帧拷贝。
+//!   避免在这里引入 CPU 旋转的额外全帧拷贝；
+//! - 用 `IDXGIOutput5::DuplicateOutput1` **只请求 BGRA8**（见 [`duplicate_output`]）：
+//!   HDR / 10bit 桌面的原生格式是 FP16 或 R10G10B10A2，而 `CopyResource` 要求源与
+//!   目标格式完全一致 —— 不协商就会在 `CopyResource` 上失败。由 DXGI 替我们做色彩
+//!   转换，比在这里实现 FP16→BGRA 便宜得多。
 
 #![cfg(windows)]
 
@@ -54,8 +58,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
     DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
 };
@@ -93,9 +97,9 @@ fn map_hresult(e: &windows::core::Error) -> std::io::Error {
 /// 在指定显示器上创建 DXGI 采集器
 pub fn create(display_name: &str) -> Result<SosDxgiCapturer, Box<dyn std::error::Error>> {
     unsafe {
-        let (adapter, output) = find_output(display_name)?;
+        let (factory, adapter, output) = find_output(display_name)?;
         let (device, context) = create_device(&adapter)?;
-        let duplication = output.DuplicateOutput(&device)?;
+        let duplication = duplicate_output(&output, &device)?;
 
         let desc: DXGI_OUTDUPL_DESC = duplication.GetDesc();
         if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
@@ -114,6 +118,7 @@ pub fn create(display_name: &str) -> Result<SosDxgiCapturer, Box<dyn std::error:
         }
 
         Ok(SosDxgiCapturer {
+            factory,
             device,
             context,
             duplication,
@@ -126,8 +131,35 @@ pub fn create(display_name: &str) -> Result<SosDxgiCapturer, Box<dyn std::error:
     }
 }
 
+/// 建立 output duplication：优先用 `IDXGIOutput5::DuplicateOutput1` 指定 BGRA8。
+///
+/// 为什么要指定格式：`CopyResource` 要求源与目标**格式与尺寸完全一致**，而桌面在
+/// HDR（Advanced Color）下原生格式是 `R16G16B16A16_FLOAT`、10bit 下是
+/// `R10G10B10A2_UNORM`。用老的 `DuplicateOutput` 拿到那种帧后，往 BGRA8 的
+/// staging 纹理上 `CopyResource` 会直接失败，表现为「开了 HDR 就很卡」——
+/// 因为上层反复重建 5 次后静默降级到 GDI（`BitBlt` 固定开销 7-8ms/帧）。
+///
+/// `DuplicateOutput1` 允许传一张支持格式表，系统会**转换**桌面图像到其中之一，
+/// 于是 HDR 桌面上也能拿到 8bit 帧，这里的下游代码一行都不用改。
+///
+/// 回退到 `DuplicateOutput` 只为 Win8/8.1 与个别拒绝格式表的驱动：那种情况下若桌面
+/// 确实不是 BGRA8，[`SosDxgiCapturer::grab`] 会给出明确的「格式不支持」错误让上层
+/// 降档，而不是让 `CopyResource` 抛一个看不懂的 HRESULT。
+unsafe fn duplicate_output(
+    output: &IDXGIOutput1,
+    device: &ID3D11Device,
+) -> WinResult<IDXGIOutputDuplication> {
+    let wanted = [DXGI_FORMAT_B8G8R8A8_UNORM];
+    if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+        if let Ok(dup) = output5.DuplicateOutput1(device, 0, &wanted) {
+            return Ok(dup);
+        }
+    }
+    output.DuplicateOutput(device)
+}
+
 /// 遍历所有适配器与输出，找到名字匹配的显示器
-unsafe fn find_output(name: &str) -> WinResult<(IDXGIAdapter1, IDXGIOutput1)> {
+unsafe fn find_output(name: &str) -> WinResult<(IDXGIFactory1, IDXGIAdapter1, IDXGIOutput1)> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
     let mut i = 0u32;
     while let Ok(adapter) = factory.EnumAdapters1(i) {
@@ -136,7 +168,7 @@ unsafe fn find_output(name: &str) -> WinResult<(IDXGIAdapter1, IDXGIOutput1)> {
             if let Ok(desc) = output.GetDesc() {
                 if utf16z_to_string(&desc.DeviceName) == name {
                     let output1: IDXGIOutput1 = output.cast()?;
-                    return Ok((adapter, output1));
+                    return Ok((factory, adapter, output1));
                 }
             }
             j += 1;
@@ -167,6 +199,9 @@ unsafe fn create_device(adapter: &IDXGIAdapter1) -> WinResult<(ID3D11Device, ID3
 }
 
 pub struct SosDxgiCapturer {
+    /// 保留 factory 只为每帧 `IsCurrent()`：HDR 开关、显示模式变化会让它失效，
+    /// 这比等 `AcquireNextFrame` 报错更早也更便宜（一次 COM 调用）。
+    factory: IDXGIFactory1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
@@ -238,6 +273,15 @@ impl SosDxgiCapturer {
         // 上一帧若还挂着（理论上不该发生），先释放，避免 InvalidCall
         self.release_frame();
 
+        // HDR 开关、显示模式 / 拓扑变化都会让 factory 失效。这比等 AcquireNextFrame
+        // 报错更早、也更便宜，避免在最坏情况下先拿到一帧错格式的纹理。
+        if !unsafe { self.factory.IsCurrent() }.as_bool() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "DXGI factory is no longer current (display mode or HDR state changed)",
+            ));
+        }
+
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         unsafe {
@@ -247,6 +291,17 @@ impl SosDxgiCapturer {
         }
         // AcquireNextFrame 成功即持有 frame，之后任何路径都必须 release
         self.acquired = AcquireState::Held;
+
+        if info.ProtectedContentMaskedOut.as_bool() {
+            // DRM 保护内容会被系统涂黑，抓到的就是黑块。这不是我们的 bug，但不提示
+            // 的话用户只会看到「远程画面黑了一块」。节流到 10 秒一条（桌面静止时
+            // 这条每帧都成立）。
+            hbb_common::throttled_log!(
+                Duration::from_secs(10),
+                warn,
+                "[CAP] Windows is masking DRM-protected content; expect black areas"
+            );
+        }
 
         // 只有光标移动、没有新画面时 LastPresentTime 为 0
         if info.LastPresentTime == 0 {
@@ -267,6 +322,20 @@ impl SosDxgiCapturer {
         unsafe {
             texture.GetDesc(&mut desc);
         }
+        // 走到这里说明 DuplicateOutput1 没被支持（Win8/8.1 或驱动拒绝了格式表），
+        // 而桌面又不是 BGRA8 —— 本采集器只处理 BGRA8，明确报「不支持」让上层降档
+        // 到 GDI，而不是让下面的 CopyResource 抛一个 E_INVALIDARG 被当成偶发错误。
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            self.release_frame();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "desktop format {:?} is not BGRA8 and DuplicateOutput1 is unavailable",
+                    desc.Format
+                ),
+            ));
+        }
+
         let (w, h) = (desc.Width, desc.Height);
 
         let result = (|| -> std::io::Result<()> {

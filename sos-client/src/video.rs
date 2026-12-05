@@ -327,8 +327,43 @@ fn raise_timer_resolution() {
 /// 单块显示器的采集循环。
 ///
 /// 该屏的订阅者全部离开后自行退出（见循环开头的空闲判定）。
+/// 让显示器在采集期间保持点亮（`SetThreadExecutionState` 的 RAII 包装）。
+///
+/// 只在**采集线程**上设，且 Drop 时复位：这条 API 改的是「调用线程」的电源请求，
+/// 留在别的线程上不会生效，忘记复位则会让机器永远不休眠。
+struct DisplayAwake;
+
+impl DisplayAwake {
+    fn acquire() -> Self {
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+        };
+
+        // 失败没有可做的事：最坏情况就是回到「会被休眠」的旧行为。
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+        }
+        Self
+    }
+}
+
+impl Drop for DisplayAwake {
+    fn drop(&mut self) {
+        use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
+
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
 fn capture_loop(display: usize) {
     log::info!("[VIDEO] capture thread started for display #{}", display);
+
+    // 抓屏期间别让显示器休眠：休眠后采集会停，而我们又把「采集停」当成异常去重建，
+    // 重建又会唤醒显示器 —— 在无人值守的机器上就是「唤醒 / 休眠」无限循环。
+    // `ES_DISPLAY_REQUIRED` 是线程级状态，线程退出时由 `DisplayAwake` 复位。
+    let _display_awake = DisplayAwake::acquire();
     // 这些缓冲放在循环外，避免与 `state.capturer` 同时可变借用 `state`
     let mut yuv: Vec<u8> = Vec::new();
     let mut mid_data: Vec<u8> = Vec::new();
@@ -1152,6 +1187,7 @@ fn create_capturer(
 }
 
 /// 采集失败的性质，决定恢复动作
+#[derive(Debug, PartialEq, Eq)]
 enum FrameFailure {
     /// 桌面无变化 / 等待超时，属正常情况
     NoFrame,
@@ -1173,6 +1209,9 @@ fn classify_frame_error(e: &std::io::Error) -> FrameFailure {
         Interrupted => FrameFailure::NoFrame,
         // 本机确实没有 desktop duplication
         ConnectionRefused => FrameFailure::Demote,
+        // 桌面格式不受支持（非 BGRA8 且 DuplicateOutput1 不可用）：重建也没用，
+        // 只有降档到 GDI 能出图
+        Unsupported => FrameFailure::Demote,
         // 非法调用：说明本实现的调用序列与驱动状态不同步，重建通常无效
         InvalidData => FrameFailure::Demote,
         // ACCESS_LOST / SESSION_DISCONNECTED / E_ACCESSDENIED 等重建即可恢复
@@ -1530,6 +1569,29 @@ mod tests {
     #[test]
     fn dropped_frame_is_reemitted_immediately() {
         assert!(should_reemit_retained(true, true, false, Duration::ZERO));
+    }
+
+    /// 桌面格式不受支持（非 BGRA8 且 DuplicateOutput1 不可用）时只有降档能出图：
+    /// 重建会拿同一个不受支持的桌面再失败一次，正是「HDR 机器上反复重建后变卡」的成因。
+    #[test]
+    fn unsupported_desktop_format_demotes_instead_of_rebuilding() {
+        use super::{classify_frame_error, FrameFailure};
+        let err = std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "desktop format R16G16B16A16_FLOAT is not BGRA8",
+        );
+        assert_eq!(classify_frame_error(&err), FrameFailure::Demote);
+    }
+
+    /// 显示模式 / HDR 状态变化会让 factory 失效：重建即可恢复，不该降档。
+    #[test]
+    fn stale_factory_rebuilds() {
+        use super::{classify_frame_error, FrameFailure};
+        let err = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "DXGI factory is no longer current",
+        );
+        assert_eq!(classify_frame_error(&err), FrameFailure::Rebuild);
     }
 
     /// 关键帧请求在节流窗口内要等，否则拥塞时会对已堵链路连发 9 倍大的突发
