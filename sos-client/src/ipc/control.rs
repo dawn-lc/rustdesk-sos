@@ -81,6 +81,28 @@ pub enum ControlMsg {
     CloseDeviceId,
     /// 主进程通知子进程退出（托盘退出 / 主进程收尾）
     Exit,
+    /// 主进程（用户会话、用户身份）读到**本机剪贴板变化**，交给子进程转给控制端。
+    ///
+    /// 载荷是序列化后的 `base::message_proto::Message`（内含 `MultiClipboards`）。
+    /// 为什么剪贴板要放主进程：上游 Windows 的设计就是「SYSTEM 服务不碰剪贴板，
+    /// 经 IPC 向用户会话进程索取」（`server/clipboard_service.rs` 的
+    /// `is_server() && is_root()` 分支 ↔ CM 的 `check_clipboard_cm()`）。
+    /// SOS 的用户会话进程就是主进程，所以剪贴板归它，子进程只转发。
+    ClipboardFromHost { data: Vec<u8> },
+    /// 子进程把控制端发来的剪贴板内容交给主进程，由主进程**写进本机剪贴板**。
+    /// 载荷同上（序列化后的 `Message`）。
+    ClipboardToHost { data: Vec<u8> },
+    /// 会话开始：让主进程按 `conn_id` 注册 cliprdr（OLE 文件剪贴板）通道。
+    ///
+    /// 文件剪贴板同样是「用户身份」能力：OLE 上下文与 C 引擎都必须跑在用户会话进程里，
+    /// 与文本剪贴板同因同解（实机自检证明 SYSTEM 子进程读写不到用户剪贴板）。
+    CliprdrOpen { conn_id: i32 },
+    /// 会话结束：主进程摘掉该 `conn_id` 的 cliprdr 通道。
+    CliprdrClose { conn_id: i32 },
+    /// 控制端发来的 cliprdr 消息 → 主进程喂给 OLE 引擎。载荷是序列化后的 `Message`。
+    CliprdrToHost { conn_id: i32, data: Vec<u8> },
+    /// 主进程 OLE 引擎产生的 cliprdr 消息 → 子进程转给控制端。载荷同上。
+    CliprdrFromHost { data: Vec<u8> },
 }
 
 const TAG_CONSENT_REQ: u8 = 1;
@@ -89,6 +111,12 @@ const TAG_SHOW_DEVICE_ID: u8 = 3;
 const TAG_CLOSE_DEVICE_ID: u8 = 4;
 const TAG_EXIT: u8 = 5;
 const TAG_CONSENT_CANCEL: u8 = 6;
+const TAG_CLIPBOARD_FROM_HOST: u8 = 7;
+const TAG_CLIPBOARD_TO_HOST: u8 = 8;
+const TAG_CLIPRD_OPEN: u8 = 9;
+const TAG_CLIPRD_CLOSE: u8 = 10;
+const TAG_CLIPRD_TO_HOST: u8 = 11;
+const TAG_CLIPRD_FROM_HOST: u8 = 12;
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
@@ -108,6 +136,38 @@ fn get_str(buf: &[u8], pos: &mut usize) -> Option<String> {
     let s = String::from_utf8(buf[*pos..*pos + len].to_vec()).ok()?;
     *pos += len;
     Some(s)
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn get_bytes(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    if *pos + 4 > buf.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().ok()?) as usize;
+    *pos += 4;
+    if *pos + len > buf.len() {
+        return None;
+    }
+    let v = buf[*pos..*pos + len].to_vec();
+    *pos += len;
+    Some(v)
+}
+
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn get_i32(buf: &[u8], pos: &mut usize) -> Option<i32> {
+    if *pos + 4 > buf.len() {
+        return None;
+    }
+    let v = i32::from_le_bytes(buf[*pos..*pos + 4].try_into().ok()?);
+    *pos += 4;
+    Some(v)
 }
 
 fn get_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
@@ -152,6 +212,31 @@ impl ControlMsg {
             }
             ControlMsg::CloseDeviceId => out.push(TAG_CLOSE_DEVICE_ID),
             ControlMsg::Exit => out.push(TAG_EXIT),
+            ControlMsg::ClipboardFromHost { data } => {
+                out.push(TAG_CLIPBOARD_FROM_HOST);
+                put_bytes(&mut out, data);
+            }
+            ControlMsg::ClipboardToHost { data } => {
+                out.push(TAG_CLIPBOARD_TO_HOST);
+                put_bytes(&mut out, data);
+            }
+            ControlMsg::CliprdrOpen { conn_id } => {
+                out.push(TAG_CLIPRD_OPEN);
+                put_i32(&mut out, *conn_id);
+            }
+            ControlMsg::CliprdrClose { conn_id } => {
+                out.push(TAG_CLIPRD_CLOSE);
+                put_i32(&mut out, *conn_id);
+            }
+            ControlMsg::CliprdrToHost { conn_id, data } => {
+                out.push(TAG_CLIPRD_TO_HOST);
+                put_i32(&mut out, *conn_id);
+                put_bytes(&mut out, data);
+            }
+            ControlMsg::CliprdrFromHost { data } => {
+                out.push(TAG_CLIPRD_FROM_HOST);
+                put_bytes(&mut out, data);
+            }
         }
         out
     }
@@ -189,6 +274,25 @@ impl ControlMsg {
             }),
             TAG_CLOSE_DEVICE_ID => Some(ControlMsg::CloseDeviceId),
             TAG_EXIT => Some(ControlMsg::Exit),
+            TAG_CLIPBOARD_FROM_HOST => Some(ControlMsg::ClipboardFromHost {
+                data: get_bytes(buf, &mut pos)?,
+            }),
+            TAG_CLIPBOARD_TO_HOST => Some(ControlMsg::ClipboardToHost {
+                data: get_bytes(buf, &mut pos)?,
+            }),
+            TAG_CLIPRD_OPEN => Some(ControlMsg::CliprdrOpen {
+                conn_id: get_i32(buf, &mut pos)?,
+            }),
+            TAG_CLIPRD_CLOSE => Some(ControlMsg::CliprdrClose {
+                conn_id: get_i32(buf, &mut pos)?,
+            }),
+            TAG_CLIPRD_TO_HOST => Some(ControlMsg::CliprdrToHost {
+                conn_id: get_i32(buf, &mut pos)?,
+                data: get_bytes(buf, &mut pos)?,
+            }),
+            TAG_CLIPRD_FROM_HOST => Some(ControlMsg::CliprdrFromHost {
+                data: get_bytes(buf, &mut pos)?,
+            }),
             _ => None,
         }
     }
@@ -206,7 +310,23 @@ pub struct ControlServer {
 impl ControlServer {
     /// 建链并等子进程接入（阻塞）。两个名字的顺序两端必须一致。
     pub fn accept(to_child: &str, from_child: &str) -> Option<std::sync::Arc<Self>> {
-        let chan = crate::ipc::duplex::Duplex::accept(to_child, from_child)?;
+        let pending = Self::create(to_child, from_child)?;
+        Self::accept_pending(pending)
+    }
+
+    /// 只建两条管道实例，不阻塞、不等接入。
+    ///
+    /// 主进程用它做**启动闸门**：建不起来说明名字已被别的进程占着，此时若照常拉起
+    /// SYSTEM 子进程，子进程会连到那个不受控的「主进程」上。
+    pub fn create(to_child: &str, from_child: &str) -> Option<crate::ipc::duplex::PendingDuplex> {
+        crate::ipc::duplex::Duplex::create_instances(to_child, from_child)
+    }
+
+    /// 等子进程接入已创建的实例（阻塞）。
+    pub fn accept_pending(
+        pending: crate::ipc::duplex::PendingDuplex,
+    ) -> Option<std::sync::Arc<Self>> {
+        let chan = crate::ipc::duplex::Duplex::accept_instances(pending)?;
         Some(std::sync::Arc::new(Self { chan }))
     }
 
@@ -268,6 +388,19 @@ impl ControlClient {
 
     /// 起分发线程处理主进程发来的消息（决定 / 退出）。
     pub fn spawn_dispatch(self: &std::sync::Arc<Self>) {
+        self.spawn_dispatch_with(&|_msg| {
+            log::warn!("[CTRL] host clipboard dropped: no handler installed");
+        });
+    }
+
+    /// 同 [`Self::spawn_dispatch`]，额外把主进程送来的剪贴板内容交给 `on_clipboard`。
+    ///
+    /// 剪贴板归主进程（用户会话、用户身份）所有，子进程只负责把它转给控制端，
+    /// 见 [`ControlMsg::ClipboardFromHost`]。回调在本线程执行，必须**不阻塞**。
+    pub fn spawn_dispatch_with<F>(self: &std::sync::Arc<Self>, on_clipboard: F)
+    where
+        F: Fn(ControlMsg) + Send + 'static,
+    {
         let client = std::sync::Arc::clone(self);
         std::thread::spawn(move || {
             while let Some(buf) = client.chan.recv() {
@@ -291,6 +424,8 @@ impl ControlClient {
                         log::info!("[CTRL] main process is exiting, sub-process exits now");
                         std::process::exit(0);
                     }
+                    Some(msg @ ControlMsg::ClipboardFromHost { .. })
+                    | Some(msg @ ControlMsg::CliprdrFromHost { .. }) => on_clipboard(msg),
                     Some(other) => log::warn!("[CTRL] unexpected message from main: {other:?}"),
                     None => {
                         log::warn!("[CTRL] undecodable message ({} bytes), ignored", buf.len())

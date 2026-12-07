@@ -298,15 +298,3 @@ impl SosConfig {
         })
     }
 }
-
-// ── 上游剪贴板服务全局实例 ──
-
-use librustdesk::service::GenericService;
-
-/// 上游 clipboard_service 全局实例（由 main 初始化，连接循环订阅）
-pub static CLIPBOARD_SVC: std::sync::OnceLock<GenericService> = std::sync::OnceLock::new();
-
-/// 设置剪贴板服务实例
-pub fn set_clipboard_service(svc: GenericService) {
-    let _ = CLIPBOARD_SVC.set(svc);
-}

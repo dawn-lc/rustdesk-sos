@@ -107,9 +107,38 @@ pub fn acquire_single_instance() -> bool {
     }
 }
 
+/// 控制通道的两条管道建不起来（通常是名字已被别的进程占用）。
+///
+/// 这种情况必须**拒绝启动**：管道名是固定的，抢占者若先建好，SYSTEM 子进程就会连上
+/// 一个不受本进程控制的「主进程」，从而被伪造的「用户已同意」绕过本机确认。
+pub fn show_control_channel_failed_and_exit() -> ! {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title: Vec<u16> = "RustDesk SOS\0".encode_utf16().collect();
+        let msg: Vec<u16> = concat!(
+            "无法创建进程间通信管道：管道名已被其他程序占用。\n\n",
+            "出于安全原因，SOS 不会在这种状态下启动（否则子进程可能连到伪造的主进程）。\n\n",
+            "请检查是否有异常的 rustdesk-sos.exe 进程，或重启后再试。\0",
+        )
+        .encode_utf16()
+        .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                windows::core::PCWSTR(msg.as_ptr()),
+                windows::core::PCWSTR(title.as_ptr()),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+    std::process::exit(1)
+}
+
 /// 已有实例在运行时提示并退出。
 ///
 /// 退出码用 0：重复启动不是错误，计划任务、服务管理器之类不应据此报失败。
+
 pub fn show_already_running_and_exit(debug: bool) -> ! {
     log::warn!("Another rustdesk-sos instance owns the single-instance mutex, exiting");
     #[cfg(windows)]

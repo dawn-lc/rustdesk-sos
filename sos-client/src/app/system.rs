@@ -228,7 +228,14 @@ pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
     // 连接输入管道
     log::info!("Connecting to input pipe: {}", INPUT_PIPE);
     let input_pipe = match connect_pipe_client(INPUT_PIPE, 6) {
-        Some(h) => h,
+        // 输入管道同样要校验服务端：伪造的输入管道能让我们以 SYSTEM 身份注入任意
+        // 鼠标/键盘事件（等于把攻击者的输入提升到 SYSTEM 上下文）。
+        Some(h) if crate::ipc::pipe::verify_pipe_server(h) => h,
+        Some(h) => {
+            log::error!("Input pipe server is not this executable, refusing: {INPUT_PIPE}");
+            unsafe { crate::ipc::pipe::close_pipe_handle(h) };
+            return Ok(());
+        }
         None => {
             log::error!("Failed to connect input pipe");
             return Ok(());
@@ -245,7 +252,16 @@ pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
     // 同步句柄上「读挂起时写排不上队」，那正是之前两次卡死的成因。
     match crate::ipc::control::ControlClient::connect(CONTROL_TO_MAIN, CONTROL_TO_SUB, 6) {
         Some(control_client) => {
-            control_client.spawn_dispatch();
+            // 剪贴板归主进程：本进程只把它转给控制端（`deliver_host_clipboard`）。
+            control_client.spawn_dispatch_with(|msg| match msg {
+                crate::ipc::control::ControlMsg::ClipboardFromHost { data } => {
+                    crate::net::connection::deliver_host_clipboard(&data)
+                }
+                crate::ipc::control::ControlMsg::CliprdrFromHost { data } => {
+                    crate::net::connection::deliver_host_cliprdr(&data)
+                }
+                other => log::warn!("[CTRL] unexpected message from main: {other:?}"),
+            });
             crate::net::rendezvous::install_control_client(Arc::clone(&control_client));
         }
         // 连不上只降级，不退出：net 侧把「没有通道」当「本进程没有界面可用」，退回
@@ -281,18 +297,10 @@ pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
     crate::video::start();
     log::info!("SOS video pipeline started ({})", crate::video::describe());
 
-    // 上游剪贴板服务 + cliprdr（OLE 文件剪贴板）。两者都是进程级全局状态，
-    // 必须在 `net::connection` 订阅之前装好。
-    log::info!("Starting upstream clipboard service...");
-    let clip_svc = librustdesk::server::clipboard_service::new("clipboard".into());
-    crate::app::config::set_clipboard_service(clip_svc);
-    #[cfg(windows)]
-    {
-        clipboard::ContextSend::enable(true);
-        if !clipboard::ContextSend::is_enabled() {
-            log::warn!("Cliprdr context initialization failed - file clipboard may not work");
-        }
-    }
+    // 文本剪贴板与文件剪贴板（cliprdr / OLE）**都不在这里起**：
+    // 两者都是「用户身份」能力 —— 本进程是 SYSTEM，读写不到交互用户的剪贴板
+    // （实机自检 3/3 失败）。服务与 OLE 上下文由主进程（用户会话、用户身份）持有，
+    // 两边通过控制通道转发，见 `ipc::control` 的 `Clipboard*` / `Cliprdr*` 消息。
 
     // 输入事件分派：`net::connection` 把远程鼠标/键盘交给 `ipc::pipe::try_send_input`，
     // 那条链路原本是「主进程写管道 → 子进程注入」。现在会话循环也在本进程，必须把

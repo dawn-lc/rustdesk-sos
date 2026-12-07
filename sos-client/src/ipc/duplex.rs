@@ -26,6 +26,7 @@ use std::sync::Mutex;
 
 use crate::ipc::pipe::{
     accept_pipe_instance, close_pipe_handle, connect_pipe_handle, create_pipe_instance,
+    verify_pipe_server,
     set_pipe_read_mode_byte,
     read_message, send_pipe_message,
     GENERIC_READ, GENERIC_WRITE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
@@ -43,12 +44,33 @@ pub struct Duplex {
     to_peer_name: String,
 }
 
+/// 已创建、尚未接入的管道对。
+///
+/// 存在的意义：让调用方能把「建实例」（同步、可失败、用来决定是否继续启动）与
+/// 「等接入」（阻塞）分成两步。
+pub struct PendingDuplex {
+    write_h: isize,
+    read_h: isize,
+    to_peer: String,
+    from_peer: String,
+}
+
+
 impl Duplex {
     /// 主进程侧：自己创建两条管道，**阻塞**到对端全部接入。
     ///
     /// `to_peer` 是本端写入的那条（对端读），`from_peer` 是对端写入的那条（本端读）。
     /// 两端必须按同样的顺序命名与连接，否则会对不上。
     pub fn accept(to_peer: &str, from_peer: &str) -> Option<Self> {
+        Self::accept_instances(Self::create_instances(to_peer, from_peer)?)
+    }
+
+    /// 只**创建**两条管道实例，不等待对端（不阻塞）。
+    ///
+    /// 单独拆出来的用途：主进程要在拉起 SYSTEM 子进程**之前**就知道管道能不能建起来。
+    /// 管道名是固定的，若已有别的进程抢先占用（`FILE_FLAG_FIRST_PIPE_INSTANCE` 会让创建
+    /// 失败），继续启动子进程就等于让子进程去连一个不受我们控制的「主进程」。
+    pub fn create_instances(to_peer: &str, from_peer: &str) -> Option<PendingDuplex> {
         // 先把两条实例都建出来，再分别等接入：否则「先建 A 就等接入」而对方先去连 B
         // 会互相等待（实机 6 秒超时的死锁）。
         let write_h = create_pipe_instance(to_peer, PIPE_ACCESS_OUTBOUND)?;
@@ -56,6 +78,22 @@ impl Duplex {
             unsafe { close_pipe_handle(write_h) };
             None
         })?;
+        Some(PendingDuplex {
+            write_h,
+            read_h,
+            to_peer: to_peer.to_owned(),
+            from_peer: from_peer.to_owned(),
+        })
+    }
+
+    /// 等待对端接入已创建的两条实例（阻塞），成功后拆成读写线程。
+    pub fn accept_instances(pending: PendingDuplex) -> Option<Self> {
+        let PendingDuplex {
+            write_h,
+            read_h,
+            to_peer,
+            from_peer,
+        } = pending;
         // 两个实例都已存在，对端可以先连任意一条；这里阻塞到两条都接上为止。
         if !accept_pipe_instance(write_h) || !accept_pipe_instance(read_h) {
             unsafe {
@@ -72,7 +110,7 @@ impl Duplex {
             );
         }
         log::info!("[DUPLEX] accepted {to_peer} / {from_peer}");
-        Some(Self::spawn(write_h, read_h, to_peer))
+        Some(Self::spawn(write_h, read_h, &to_peer))
     }
 
 
@@ -83,6 +121,15 @@ impl Duplex {
             unsafe { close_pipe_handle(write_h) };
             None
         })?;
+        // 连上之后先校验对端就是**我们自己这个可执行文件**：管道名固定，任何本机进程都能
+        // 抢先创建同名管道，只靠 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防不住「先建者」。
+        if !verify_pipe_server(read_h) {
+            unsafe {
+                close_pipe_handle(write_h);
+                close_pipe_handle(read_h);
+            }
+            return None;
+        }
         // 客户端句柄的读模式不保证与服务器一致，显式设一次。
         if !unsafe { set_pipe_read_mode_byte(read_h) } {
             log::info!(

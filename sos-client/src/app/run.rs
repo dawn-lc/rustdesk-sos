@@ -267,7 +267,18 @@ pub async fn run() -> ResultType<()> {
     let (ctrl_tx, mut ctrl_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::ipc::control::ControlMsg>();
     let _ = CONTROL_TX.set(ctrl_tx);
-    spawn_control_server();
+    // 启动闸门：管道实例必须**在这里**同步建起来。管道名是固定的，若已被别的进程
+    // 抢先占用（FILE_FLAG_FIRST_PIPE_INSTANCE 会让创建失败），继续拉起 SYSTEM 子进程
+    // 就等于让子进程去连一个不受我们控制的「主进程」—— 伪造 ConsentDecision(Accepted)
+    // 即可绕过本机点按确认。所以这里失败就拒绝启动，而不是降级。
+    let Some(pending_control) = crate::ipc::control::ControlServer::create(
+        crate::app::constants::CONTROL_TO_SUB,
+        crate::app::constants::CONTROL_TO_MAIN,
+    ) else {
+        log::error!("[CTRL] cannot create the control pipes, refusing to start");
+        crate::app::bootstrap::show_control_channel_failed_and_exit();
+    };
+    spawn_control_server_with(pending_control);
 
     // 5. 以 SYSTEM 身份启动子进程（常驻），获取进程句柄用于看门狗。
     //    会话运行时要连的服务器、公钥和密码都在子进程里生效，必须一起透传下去。
@@ -287,8 +298,16 @@ pub async fn run() -> ResultType<()> {
     //     零轮询、零心跳 — 纯事件驱动。子进程死亡时自动重建管道/控制通道 + 重启子进程。
     crate::app::watchdog::spawn(sub_proc_handle, cli.debug, inherit);
 
-    // 6. 视频管线 / 安全桌面监听 / 剪贴板 / 信令都已搬进 SYSTEM 子进程（见 `app::system::run_service`），
-    //    本进程不再持有任何会话运行时状态。
+    // 6. 视频管线 / 安全桌面监听 / 信令都已搬进 SYSTEM 子进程（见 `app::system::run_service`）。
+    //
+    //    **剪贴板例外，它归本进程**：本进程跑在交互用户会话、用户身份下，只有它能读写
+    //    用户桌面上的剪贴板。上游 Windows 的分工也是如此 —— SYSTEM 服务一侧根本不碰
+    //    剪贴板，而是经 IPC 向用户会话进程索取（`server/clipboard_service.rs` 的
+    //    `is_server() && is_root()` 分支 ↔ CM 的 `check_clipboard_cm()`）。
+    //    实机验证：SYSTEM 子进程读交互桌面剪贴板 3/3 失败。
+    let mut clip_rx = start_clipboard_bridge();
+    // 文件剪贴板（cliprdr / OLE）：同样是用户身份能力，必须在本进程（用户会话）启用。
+    crate::app::cliprdr::enable_engine();
 
     // 7. 创建托盘（tokio unbounded channel，支持异步 recv，无需轮询）
     let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel::<crate::app::tray::TrayCommand>();
@@ -323,8 +342,12 @@ pub async fn run() -> ResultType<()> {
                 }
             }
 
-            // 子进程的界面请求（确认弹窗 / 设备编号 / 撤回）
+            // 子进程的界面请求（确认弹窗 / 设备编号 / 撤回 / 剪贴板回写）
             Some(msg) = ctrl_rx.recv() => handle_control_msg(msg),
+
+            // 本机剪贴板变化 → 交给子进程转给控制端
+            Some(data) = clip_rx.recv() => forward_clipboard_to_sub(&data),
+
         }
     }
 
@@ -347,7 +370,7 @@ static CONTROL_TX: std::sync::OnceLock<
 static CONTROL_SERVER: std::sync::Mutex<Option<std::sync::Arc<crate::ipc::control::ControlServer>>> =
     std::sync::Mutex::new(None);
 
-fn control_server() -> Option<std::sync::Arc<crate::ipc::control::ControlServer>> {
+pub(crate) fn control_server() -> Option<std::sync::Arc<crate::ipc::control::ControlServer>> {
     CONTROL_SERVER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -369,6 +392,21 @@ pub(crate) fn reset_control_server() {
     }
 }
 
+/// 用**已创建**的管道实例起控制通道服务（首启路径，失败已在调用方处理）。
+fn spawn_control_server_with(pending: crate::ipc::duplex::PendingDuplex) {
+    std::thread::spawn(move || {
+        let Some(server) = crate::ipc::control::ControlServer::accept_pending(pending) else {
+            log::error!("[CTRL] cannot establish the control channel");
+            return;
+        };
+        publish_control_server(server);
+    });
+}
+
+/// 看门狗重启子进程时用：自行建实例并等接入。
+///
+/// 这里**不能**用首启的 fail-closed 语义：上一轮服务线程可能还没走到 `CloseHandle`，
+/// 短暂撞名属于正常现象，必须靠 `PIPE_CREATE_RETRY` 重试，失败也只降级不退出。
 pub(crate) fn spawn_control_server() {
     std::thread::spawn(|| {
         // 建链会阻塞到子进程接入，所以整段放后台线程：子进程起不来时不能把主进程一起挂住。
@@ -381,6 +419,13 @@ pub(crate) fn spawn_control_server() {
         };
         // 分发线程只做转发，不弹窗：`ui::consent` 最长等 180 秒，占住它之后同一时间到达的
         // `ConsentCancel` 就收不到，窗口会一直挂到超时、`GATE` 也被占住。
+        publish_control_server(server);
+    });
+}
+
+/// 装上分发线程并把服务端发布给事件循环（两条路径共用）。
+fn publish_control_server(server: std::sync::Arc<crate::ipc::control::ControlServer>) {
+    {
         server.spawn_dispatch(|_server, msg| match CONTROL_TX.get() {
             Some(tx) => {
                 if tx.send(msg).is_err() {
@@ -391,7 +436,7 @@ pub(crate) fn spawn_control_server() {
         });
         *CONTROL_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
         log::info!("[CTRL] control channel ready");
-    });
+}
 }
 
 /// 通知子进程退出（托盘退出 / 主进程收尾）。
@@ -444,6 +489,13 @@ fn handle_control_msg(msg: crate::ipc::control::ControlMsg) {
             });
         }
         // 控制端在等待期间断开了（或它的密码先通过）：立刻收窗，别占着 GATE 白等到超时。
+        // 控制端发来的剪贴板内容：**由本进程写进用户剪贴板**（子进程是 SYSTEM，写不到）。
+        ControlMsg::ClipboardToHost { data } => apply_clipboard_from_sub(&data),
+        ControlMsg::CliprdrOpen { conn_id } => crate::app::cliprdr::open(conn_id),
+        ControlMsg::CliprdrClose { conn_id } => crate::app::cliprdr::close(conn_id),
+        ControlMsg::CliprdrToHost { conn_id, data } => {
+            crate::app::cliprdr::apply_from_child(conn_id, &data)
+        }
         ControlMsg::ConsentCancel => crate::ui::consent::cancel_pending(),
         ControlMsg::ShowDeviceId { id } => crate::ui::device_id::show(&id),
         ControlMsg::CloseDeviceId => crate::ui::device_id::close(),
@@ -478,5 +530,87 @@ fn consent_outcome(decision: crate::ui::consent::Decision) -> crate::ipc::contro
 fn init_sodium() {
     if hbb_common::sodiumoxide::init().is_err() {
         log::error!("Failed to initialize libsodium");
+    }
+}
+
+// ── 剪贴板桥（主进程侧）──
+
+/// 启动上游剪贴板服务，把「本机剪贴板变化」桥到 tokio 事件循环。
+///
+/// 这里直接用上游 `server::clipboard_service`：它内部已经在监听系统剪贴板、按格式
+/// 打包成 `Message`，没有理由自己重写一遍。返回的 `String` 是服务名句柄（仅保活用）。
+/// 主进程持有的剪贴板服务句柄（drop 掉会取消订阅，所以挂在静态里）。
+static CLIPBOARD_SVC_MAIN: std::sync::OnceLock<
+    librustdesk::service::GenericService,
+> = std::sync::OnceLock::new();
+
+fn start_clipboard_bridge() -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+    use hbb_common::protobuf::Message as _;
+    let svc = librustdesk::server::clipboard_service::new("clipboard".into());
+    // 订阅者通道：上游服务产出 `Message` 就投到这里。
+    let (svc_tx, mut svc_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        tokio::time::Instant,
+        std::sync::Arc<base::protos::message::Message>,
+    )>();
+    let inner = librustdesk::ConnInner::new(0, Some(svc_tx), None);
+    librustdesk::service::Service::on_subscribe(&svc, inner);
+    log::info!("[CLIP] clipboard service started in the main process (user session)");
+
+    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some((_ts, msg)) = svc_rx.recv().await {
+            match msg.write_to_bytes() {
+                Ok(bytes) => {
+                    if out_tx.send(bytes).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => log::warn!("[CLIP] cannot serialize local clipboard: {e}"),
+            }
+        }
+    });
+    // 服务句柄必须活到进程结束：drop 掉就取消订阅，剪贴板监听会停。
+    let _ = CLIPBOARD_SVC_MAIN.set(svc);
+    out_rx
+}
+
+/// 本机剪贴板变化 → 控制通道 → 子进程 → 控制端。
+fn forward_clipboard_to_sub(data: &[u8]) {
+    if let Some(server) = control_server() {
+        server.send(&crate::ipc::control::ControlMsg::ClipboardFromHost {
+            data: data.to_vec(),
+        });
+    }
+}
+
+/// 控制端发来的剪贴板内容 → 写进用户剪贴板。
+fn apply_clipboard_from_sub(data: &[u8]) {
+    use hbb_common::protobuf::Message as _;
+    let msg = match base::protos::message::Message::parse_from_bytes(data) {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("[CLIP] undecodable clipboard from sub-process: {e}");
+            return;
+        }
+    };
+    if msg.has_multi_clipboards() {
+        let clipboards = msg.multi_clipboards().clipboards.clone();
+        hbb_common::throttled_log!(
+            std::time::Duration::from_secs(5),
+            info,
+            "[CLIP] in: writing {} formats to the local clipboard",
+            clipboards.len()
+        );
+        librustdesk::clipboard::update_clipboard(
+            clipboards,
+            librustdesk::clipboard::ClipboardSide::Host,
+        );
+    } else if msg.has_clipboard() {
+        let clipboards = vec![msg.clipboard().clone()];
+        log::debug!("[CLIP] in: writing 1 format to the local clipboard");
+        librustdesk::clipboard::update_clipboard(
+            clipboards,
+            librustdesk::clipboard::ClipboardSide::Host,
+        );
     }
 }

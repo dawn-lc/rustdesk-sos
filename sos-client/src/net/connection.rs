@@ -1739,20 +1739,15 @@ async fn run_service_loop(
     // 该连接初始观看第 0 块屏；`SwitchDisplay` 会更新 `Session` 里的值。
     let display: usize = 0;
     crate::video::subscribe(conn_id, display, tx.clone(), tx_video.clone());
+    *SESSION_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     log::info!(
         "Subscribed to SOS video pipeline as conn #{} ({})",
         conn_id,
         crate::video::describe()
     );
 
-    if let Some(clip_svc) = crate::app::config::CLIPBOARD_SVC.get() {
-        let inner = librustdesk::ConnInner::new(conn_id, Some(tx.clone()), None);
-        librustdesk::service::Service::on_subscribe(clip_svc, inner);
-        log::info!(
-            "Subscribed to upstream clipboard service as conn #{}",
-            conn_id
-        );
-    }
+    // 剪贴板服务订阅**不在这里**：它跑在主进程（用户会话、用户身份），
+    // 本进程只通过控制通道转发，见 `deliver_host_clipboard` 与入站分支。
 
     // ── 订阅光标和位置服务（使客户端显示正常鼠标样式而非触控样式）──
     let cursor_svc = cursor_service();
@@ -1774,10 +1769,14 @@ async fn run_service_loop(
     // 1 秒定时分支里的 [`sync_cursor_services`]。
     let mut svc_subscribed = true;
 
-    // ── 注册 cliprdr 通道（文件剪贴板引擎的回调通道）──
-    let rx_cliprdr = clipboard::get_rx_cliprdr_server(conn_id);
-    log::info!("Registered cliprdr channel for conn #{}", conn_id);
-    let mut rx_cliprdr_guard = rx_cliprdr.lock().await;
+    // ── 文件剪贴板（cliprdr / OLE）交给主进程 ──
+    //
+    // 与文本剪贴板同一个根因：OLE 上下文和 C 引擎都要在**用户身份**的进程里才可用。
+    // 主进程按 `conn_id` 注册通道，本进程只在两个方向转发。
+    if let Some(control) = crate::net::rendezvous::control_client() {
+        control.send(&crate::ipc::control::ControlMsg::CliprdrOpen { conn_id });
+        log::info!("[CLIP] handed cliprdr channel for conn #{} to the main process", conn_id);
+    }
 
     // 通知自建 QoS 有新连接。显示器名由 `CaptureState` 侧解析，
     // 这里先用索引对应的真实设备名注册，供 QoS 按屏聚合。
@@ -1833,6 +1832,17 @@ async fn run_service_loop(
 
             // 普通消息（来自剪贴板/光标/位置服务）
             Some((_ts, msg)) = rx.recv() => {
+                // 剪贴板是低频事件（用户点一次复制才一条），用 info 记录三个环节，
+                // 便于区分「服务没产出」「产出但没送到」：这里记的是**出站**。
+                // 出站是本机用户复制触发，频率天然低；仍用 trace 避免刷屏。
+                if msg.has_clipboard() {
+                    log::trace!("[CLIP] out: Clipboard {} bytes", msg.clipboard().content.len());
+                } else if msg.has_multi_clipboards() {
+                    log::trace!(
+                        "[CLIP] out: MultiClipboards {} formats",
+                        msg.multi_clipboards().clipboards.len()
+                    );
+                }
                 if let Err(e) = conn.send(msg).await {
                     log::error!("Failed to send message: {}", e);
                     send_close_reason_conn(&mut conn, "Send error").await;
@@ -1840,17 +1850,6 @@ async fn run_service_loop(
                 }
             }
 
-            // cliprdr 文件剪贴板消息（来自 C 引擎的回调，转发到远程客户端）
-            clip_msg = rx_cliprdr_guard.recv() => {
-                if let Some(clip) = clip_msg {
-                    let msg = librustdesk::clipboard_file::clip_2_msg(clip);
-                    if let Err(e) = conn.send(Arc::new(msg)).await {
-                        log::error!("Failed to send cliprdr message: {}", e);
-                        send_close_reason_conn(&mut conn, "Send error").await;
-                        break;
-                    }
-                }
-            }
 
             // 接收远程消息
             msg = conn.recv() => {
@@ -1944,11 +1943,14 @@ async fn run_service_loop(
 
     // 取消订阅自建视频链路
     crate::video::unsubscribe(conn_id);
+    // 会话结束就摘掉剪贴板转发端，避免主进程的剪贴板被投进死连接。
+    *SESSION_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     log::info!("Unsubscribed from SOS video pipeline (conn #{})", conn_id);
 
-    // 移除 cliprdr 通道
-    clipboard::remove_channel_by_conn_id(conn_id);
-    log::info!("Removed cliprdr channel for conn #{}", conn_id);
+    // 通知主进程摘掉这个连接的 cliprdr 通道（OLE 引擎在主进程里）
+    if let Some(control) = crate::net::rendezvous::control_client() {
+        control.send(&crate::ipc::control::ControlMsg::CliprdrClose { conn_id });
+    }
 
     // 通知自建 QoS 连接已关闭
     crate::video::qos::with(|q| q.on_connection_close(conn_id));
@@ -1970,6 +1972,54 @@ async fn run_service_loop(
     }
 
     Ok(())
+}
+
+/// 当前活动会话的发送端：主进程读到剪贴板变化时，靠它转给控制端。
+///
+/// 会话是串行的（同一时刻只有一个控制端），所以用「单槽」而不是 map。
+static SESSION_TX: std::sync::Mutex<Option<crate::video::Sender>> =
+    std::sync::Mutex::new(None);
+
+/// 主进程（用户会话、用户身份）送来的剪贴板内容 → 转给控制端。
+///
+/// 由 `ipc::control` 的分发线程调用（见 `app::system` 里安装的钩子）。
+pub fn deliver_host_clipboard(data: &[u8]) {
+    use hbb_common::protobuf::Message as _;
+    let msg = match base::protos::message::Message::parse_from_bytes(data) {
+        Ok(m) => std::sync::Arc::new(m),
+        Err(e) => {
+            log::warn!("[CLIP] undecodable clipboard from main: {e}");
+            return;
+        }
+    };
+    let guard = SESSION_TX.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(tx) => {
+            log::info!("[CLIP] out: from main process");
+            if tx.send((tokio::time::Instant::now(), msg)).is_err() {
+                log::warn!("[CLIP] session channel is gone, dropping host clipboard");
+            }
+        }
+        None => log::debug!("[CLIP] no active session, dropping host clipboard"),
+    }
+}
+
+/// 主进程 OLE 引擎产生的 cliprdr 消息 → 转给控制端。
+///
+/// 与 [`deliver_host_clipboard`] 同构，由 `ipc::control` 的分发线程调用。
+pub fn deliver_host_cliprdr(data: &[u8]) {
+    use hbb_common::protobuf::Message as _;
+    let msg = match base::protos::message::Message::parse_from_bytes(data) {
+        Ok(m) => std::sync::Arc::new(m),
+        Err(e) => {
+            log::warn!("[CLIP] undecodable cliprdr from main: {e}");
+            return;
+        }
+    };
+    let guard = SESSION_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send((tokio::time::Instant::now(), msg));
+    }
 }
 
 /// 文件传输专用循环（不启动视频/剪贴板服务）
@@ -2241,33 +2291,43 @@ async fn handle_incoming_message(
         data.extend_from_slice(&crate::app::constants::MSG_KEY.to_ne_bytes());
         data.extend_from_slice(&proto_bytes);
         crate::ipc::pipe::try_send_input(data);
-    } else if msg.has_clipboard() {
-        // 单个剪贴板（文本/图片）
-        librustdesk::clipboard::update_clipboard(
-            vec![msg.clipboard().clone()],
-            librustdesk::clipboard::ClipboardSide::Host,
-        );
-    } else if msg.has_multi_clipboards() {
-        // 多格式剪贴板（文本/图片/特殊格式）
-        let mcb = msg.multi_clipboards();
-        librustdesk::clipboard::update_clipboard(
-            mcb.clipboards.clone(),
-            librustdesk::clipboard::ClipboardSide::Host,
-        );
-    } else if msg.has_cliprdr() {
-        // 文件剪贴板协议（Cliprdr）- 使用上游 cliprdr C 引擎处理
-        #[cfg(windows)]
-        {
-            if let Some(clip) = librustdesk::clipboard_file::msg_2_clip(msg.cliprdr().clone()) {
-                let _ = clipboard::ContextSend::proc(|context| {
-                    context
-                        .server_clip_file(conn_id, clip)
-                        .map_err(|e| e.into())
-                });
+    } else if msg.has_clipboard() || msg.has_multi_clipboards() {
+        // 控制端发来的剪贴板内容：**交给主进程写入**，不在本进程写。
+        //
+        // 本进程是 SYSTEM 身份，看不到也改不了交互用户的剪贴板（实机自检 3/3 失败）；
+        // 上游 Windows 的分工就是「剪贴板归用户会话进程」，这里对应主进程。
+        // **对端可控频率**：恶意控制端可以狂发 Clipboard 刷日志，必须限流。
+        hbb_common::throttled_log!(
+            std::time::Duration::from_secs(5),
+            info,
+            "[CLIP] in: {} formats",
+            if msg.has_clipboard() {
+                1
+            } else {
+                msg.multi_clipboards().clipboards.len()
             }
+        );
+        match msg.write_to_bytes() {
+            Ok(bytes) => {
+                if let Some(control) = crate::net::rendezvous::control_client() {
+                    control.send(&crate::ipc::control::ControlMsg::ClipboardToHost { data: bytes });
+                }
+            }
+            Err(e) => log::warn!("[CLIP] cannot serialize inbound clipboard: {e}"),
         }
-        #[cfg(not(windows))]
-        log::warn!("Cliprdr messages not supported on this platform");
+    } else if msg.has_cliprdr() {
+        // 文件剪贴板：交给主进程的 OLE 引擎处理（本进程是 SYSTEM，碰不了用户剪贴板）。
+        match msg.write_to_bytes() {
+            Ok(bytes) => {
+                if let Some(control) = crate::net::rendezvous::control_client() {
+                    control.send(&crate::ipc::control::ControlMsg::CliprdrToHost {
+                        conn_id,
+                        data: bytes,
+                    });
+                }
+            }
+            Err(e) => log::warn!("[CLIP] cannot serialize inbound cliprdr: {e}"),
+        }
     } else if msg.has_misc() {
         let misc = msg.misc();
         // 调试日志

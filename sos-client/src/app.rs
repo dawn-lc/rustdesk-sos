@@ -4,6 +4,7 @@
 //! 真正的入口逻辑（[`run`]，即原来的 `main.rs` 主体）。
 
 pub mod bootstrap;
+pub mod cliprdr;
 pub mod console;
 pub mod config;
 pub mod constants;

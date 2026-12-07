@@ -362,3 +362,50 @@
   避免补帧式背靠背发送。
 
 ---
+
+## 剪贴板 / 进程身份
+
+**SYSTEM 子进程读写不到交互用户的剪贴板。** 2026-12-07 实机加了一次性自检
+（`librustdesk::clipboard::check_clipboard(..)`，重试 3 次）：三次都返回空，但
+**不报错** —— `arboard` 拿到的是另一套剪贴板，`Ok(空)` 被上游当成「没有内容」。
+所以「剪贴板不工作」在日志里可能完全无痕。
+
+为什么走到这条路上：上游 Windows 的 `server/clipboard_service.rs` 有个分支
+
+```rust
+if crate::common::is_server() && crate::platform::is_root() {
+    self.read_clipboard_from_cm_ipc()   // 向用户会话的 CM 进程索取
+}
+// 否则：本进程 arboard 直读
+```
+
+而 `common::is_server()` 的实现是 `std::env::args().nth(1) == Some("--server")`。
+SOS 子进程用 `--service` 启动 ⇒ `is_server()` 为 false、`is_root()` 为 true，于是
+**恰好落进上游从未在 SYSTEM 身份下验证过的本地直读分支**。上游本身不在 SYSTEM 里读
+剪贴板：装了服务的 RustDesk 会把 `--server` 以**用户身份**送进交互会话。
+
+结论：剪贴板是「用户身份」能力，归主进程；子进程只做转发。文本剪贴板与文件剪贴板
+（cliprdr/OLE）都适用，后者同理 —— OLE 上下文也必须在用户会话进程里。
+
+**顺带记一个反例**：不能想当然认为「SYSTEM 什么都做不了」。同一台机器上 SYSTEM 子进程
+的采集与输入注入完全正常（它是 SYSTEM + session 1 + `winsta0\default`），写用户桌面
+的日志文件也正常。所以判断某个能力归属时，依据是**它要不要用户身份**，不是权限高低。
+
+**文件剪贴板的数据形状**：`Cliprdr` 协议全部内联（`bytes format_data` /
+`bytes requested_data`），没有 raw 帧，所以整条 `Message` 序列化过控制通道即可，
+不需要另开二进制通道。
+
+## 命名管道
+
+- 默认 `SECURITY_ATTRIBUTES`（`lpSecurityAttributes = NULL`）用的是**创建者令牌的默认
+  DACL**，其中含创建者用户 SID ⇒ 同一个用户在中完整性下跑的程序也能打开这条管道。
+  控制通道承载确认请求（对端 ID/名称/地址）与剪贴板内容，因此必须显式收紧到
+  `SYSTEM` + `Administrators`。
+- `FILE_FLAG_FIRST_PIPE_INSTANCE` 只防「创建之后」被抢，**防不住先建者**：抢占者先建，
+  我们创建直接失败。所以主进程要在拉起子进程**之前**同步建实例（fail-closed），
+  连接方还要再用 `GetNamedPipeServerProcessId` + `QueryFullProcessImageNameW` 校验对端
+  映像就是本 exe。
+- `PIPE_REJECT_REMOTE_CLIENTS`（`0x8`）必须加：不加就能经 SMB `\\host\pipe\name`
+  从远端接入，而控制通道没有消息认证。
+- 看门狗重建通道时**不能**用 fail-closed：上一轮服务线程可能还没走到 `CloseHandle`，
+  撞名会让创建短暂失败，`PIPE_CREATE_RETRY` 的重试就是为这个留的。

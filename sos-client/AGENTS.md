@@ -14,7 +14,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | 本文件 | 改代码前必须知道的**规则**：硬约束、目录/模块地图、构建发布、上游依赖、架构要点、日志字段、测试与提交规范 |
-| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / CPU / 环境事实。**动手前先读对应主题** |
+| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / **剪贴板与进程身份** / **命名管道** / CPU / 环境事实。**动手前先读对应主题** |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 刻意留下的行为与系统级限制，**不要当 bug 修** |
 | [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) | 文件传输**契约对照表**：每个 FileAction / FileResponse 的上游处理与回包、任务生命周期顺序约束、泵的驱动方式、已知偏差。**改 `net/file_transfer.rs` 前先读** |
 | [`README.md`](README.md) | 面向人的构建 / 运行 / 部署说明 |
@@ -378,6 +378,42 @@ rust-analyzer 又慢又吃内存（实测 11.8 GB）**是正常的**，不是卡
   `AdjustTokenPrivileges` 部分授予也返回成功，必须再查 `GetLastError()==1300`）。
 - 启用特权失败会回退会话内命名，此时主进程按 `uses_global_namespace()` 给子进程
   传 `--no-global`，**不能**把它送进别的会话（连不上命名对象）。
+
+### 能力归属：谁在哪个进程
+
+只问两句，**按顺序**：
+
+1. **要安全桌面（Winlogon/UAC）或 SYSTEM 特权？** → 子进程
+2. **要「用户身份」？**（剪贴板、HKCU、`%USERPROFILE%`、用户证书、UI 交互）→ 主进程
+
+| 归属 | 能力 |
+| --- | --- |
+| SYSTEM 子进程 | 采集（含安全桌面）、编码与码率探测、故障回退、输入注入（含安全桌面）、安全桌面监听、网络主循环/信令/打洞/WebRTC、文件传输 I/O、CPU 采样 |
+| 管理员主进程 | **文本剪贴板**、**文件剪贴板（cliprdr/OLE）**、确认弹窗、设备编号窗、托盘、看门狗、配置读取 |
+
+**剪贴板必须在主进程**：子进程虽是 SYSTEM 且与用户同处 `winsta0\default`，但**读不到用户
+剪贴板**（`check_clipboard` 不报错、只返回空）。两端经 `ipc::control` 的 `Clipboard*` /
+`Cliprdr*` 消息转发。实测依据与 `is_server()` 那个坑见 [`docs/PITFALLS.md`](docs/PITFALLS.md)「剪贴板」。
+
+**刻意设计，不要当 bug 修**：文件传输默认从盘符根开始；映射网络盘 / 代理 / 用户证书 /
+多用户切换不在实现范围。
+
+### 命名管道的安全约束（不要放宽）
+
+管道名**固定可预测**，任何本机进程都能抢先创建同名管道；控制通道不做消息认证，能连上
+就等于能伪造「用户已同意」。四道防线缺一不可：
+
+| 防线 | 位置 | 挡的是什么 |
+| --- | --- | --- |
+| 显式 DACL 只给 `SYSTEM`+`Administrators` | `ipc/pipe.rs` 的 `PIPE_SDDL` | 默认 DACL 含创建者用户 SID → 同用户中完整性进程能读走剪贴板内容、伪造确认 |
+| `PIPE_REJECT_REMOTE_CLIENTS` | 两处 `CreateNamedPipeW` | 经 SMB `\\host\pipe\name` 从远端接入 |
+| `FILE_FLAG_FIRST_PIPE_INSTANCE` | 同上 | 第二实例抢走客户端（历史：两个 SOS 各接一半客户端互相踢） |
+| `verify_pipe_server()` | `duplex::connect` + 子进程输入管道 | 「先建者」占名：连接方必须校验对端就是本 exe |
+
+**首启 fail-closed，看门狗重建例外**：主进程在拉起子进程**之前**同步建实例
+（`ControlServer::create`），失败弹窗退出 —— 否则子进程会连到抢占者的管道。但
+`app::watchdog` 的重建路径**必须**保留重试+降级：上一轮线程还没 `CloseHandle` 时撞名
+是正常现象，fail-closed 会把会话打死。
 
 ### 自建视频链路
 
