@@ -18,8 +18,15 @@
 #
 # 不跑测试：采集 / 编码类测试需要真实桌面与 GPU，CI 上必然空转或跳过，没有意义。
 #
-# 发布：**只在推送变更时**（push 到 sos）把产物发成滚动 Nightly release（tag nightly，
-# 预发布）。PR 只编译不发；workflow_dispatch 默认也不发，需要时勾 publish_nightly。
+# 发布有两条互不干扰的路径：
+#
+#   1. **Nightly（预发布）**：push 到 sos 分支时自动发，tag 形如
+#      `nightly-YYYYMMDD-<sha>`，`--prerelease`，只保留最近 30 个。
+#   2. **正式发布**：推到 `v*` tag 时发（`v1.4.9-sos.N`），**不带** --prerelease，
+#      标记 `--latest`，永久保留。tag 里的版本号必须与 Cargo.toml 一致，否则
+#      publish-release 会直接失败（防止把 1.4.9 的产物标成别的版本发出去）。
+#
+# PR 只编译不发；workflow_dispatch 默认也不发，需要时勾 publish_nightly。
 # 发布 job 与构建 job 分离：构建 job 只要 contents: read，写入权限仅发布 job 持有。
 
 name: "Build RustDesk SOS (Windows x64)"
@@ -38,6 +45,10 @@ on:
   push:
     branches:
       - sos
+    # 正式发布走 tag：`v1.4.9-sos.N`。tag 推送时**不受 paths 过滤**（GitHub 的
+    # paths 只作用于分支推送），所以下面 publish-release 能可靠拿到产物。
+    tags:
+      - "v*"
     paths:
       - "sos-client/**"
       - ".github/workflows/sos-build.yml"
@@ -185,7 +196,9 @@ jobs:
     runs-on: ubuntu-latest
     # push 才自动发布；PR 永不发布（否则任何未合并的 PR 都能发版）。
     # 手动 dispatch 需要显式勾 publish_nightly。
-    if: ${{ github.event_name == 'push' || inputs.publish_nightly == true }}
+    # **必须排除 tag**：推 `v*` tag 也是 push 事件，不排除的话打正式版会顺带发一个
+    # nightly，两条发布路径互相污染。
+    if: ${{ (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) || inputs.publish_nightly == true }}
     permissions:
       contents: write
     env:
@@ -263,3 +276,80 @@ jobs:
             echo "删除过旧 Nightly：$t"
             gh release delete "$t" --yes --cleanup-tag
           done
+
+  publish-release:
+    name: publish-release
+    needs: build
+    runs-on: ubuntu-latest
+    # 只有 `v<版本>-sos.<N>` tag 才是正式发布。不要放宽成 `v*`：仓库里还有上游遗留的
+    # `v0.0.1` 之类 tag，放宽会让它们也触发（然后在版本闸门处失败，制造噪音）。
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-sos.') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source code
+        # fetch-depth: 0 是为了算「上个正式版以来改了什么」；不要子模块。
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Download build artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustdesk-sos-windows-x64
+          path: dist
+
+      - name: Publish stable release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          TAG="${GITHUB_REF_NAME}"
+          # 版本一致性闸门：tag 必须是 v<Cargo 版本>-sos.<N>。
+          # 不做这道检查的话，很容易出现「exe 里是 1.4.9、release 标成 1.5.0」这种
+          # 对不上的情况 —— 而 VERSION 又要作为 PeerInfo.version 上报给控制端，
+          # 版本错了会直接改变控制端的特性开关行为。
+          CRATE_VERSION=$(grep -m1 '^version' sos-client/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          echo "Cargo 版本: ${CRATE_VERSION} / tag: ${TAG}"
+          case "$TAG" in
+            "v${CRATE_VERSION}-sos."*) ;;
+            *) echo "tag 与 Cargo.toml 版本不一致：期望 v${CRATE_VERSION}-sos.N，实际 ${TAG}"; exit 1 ;;
+          esac
+
+          if [ -f "dist/dist/rustdesk-sos.exe" ]; then mv dist/dist/* dist/ && rmdir dist/dist; fi
+          test -f dist/rustdesk-sos.exe || { echo "产物缺失，artifact 布局变了？"; ls -R dist; exit 1; }
+          mv dist/rustdesk-sos.exe dist/rustdesk-sos-windows-x64.exe
+
+          # 发布说明 = BUILD-INFO（提交/大小/sha256/工具链，本身就是给人看的表格）
+          # + 自上一个正式版以来 sos-client 的提交。没有上一个正式版时退化成全部历史。
+          PREV=$(git tag --list 'v*-sos.*' --sort=-v:refname | grep -v "^${TAG}$" | head -n1 || true)
+          {
+            cat dist/BUILD-INFO.txt
+            echo ""
+            if [ -n "$PREV" ]; then
+              echo "## 自 ${PREV} 以来的变更"
+            else
+              echo "## 变更（首个正式版，列出全部 sos-client 提交）"
+            fi
+            echo ""
+            RANGE="${PREV:+${PREV}..}HEAD"
+            # 用 --max-count 而不是管道接 head：`set -o pipefail` 下 git log 会因为
+            # SIGPIPE 让整步失败（提交数超过上限时必现）。
+            git log --max-count=100 --no-merges --pretty='- %s (%h)' "$RANGE" -- sos-client
+            echo ""
+            echo "构建记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > NOTES.md
+
+          # --verify-tag：tag 必须已存在（由人推上去），不允许发布 job 顺手造 tag。
+          # 不带 --prerelease、带 --latest：这就是「当前正式版」。
+          gh release create "$TAG" \
+            --verify-tag \
+            --latest \
+            --title "RustDesk SOS ${TAG#v}" \
+            --notes-file NOTES.md \
+            dist/rustdesk-sos-windows-x64.exe
+
+          echo "已发布：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/$TAG"

@@ -128,7 +128,8 @@ PowerShell**，也不复制编译 / 压缩 / 校验逻辑。
 
 | 触发 | 条件 |
 | --- | --- |
-| `push` | 分支 `sos`，且改动落在 `sos-client/**` 或工作流自身 |
+| `push`（分支） | 分支 `sos`，且改动落在 `sos-client/**` 或工作流自身 |
+| `push`（tag） | `v*` tag。**不过路径过滤**（GitHub 的 `paths` 只作用于分支推送） |
 | `pull_request` | 同上路径过滤 |
 | `workflow_dispatch` | 手动；可勾 `no_upx`（交付未压缩版） |
 
@@ -156,6 +157,25 @@ release（tag 形如 `nightly-YYYYMMDD-<短提交>`，标记为 pre-release，�
 构建 job 只要 `contents: read`，写权限只在发布 job 内。只用 `gh` CLI，不引第三方 release
 action。仓库里只保留最近 `KEEP_NIGHTLIES`（默认 30）个 Nightly，更旧的连同 tag 自动删除；
 正式发布（非 `nightly-` 前缀）永不被清理。
+
+**正式发布**：推一个 `v1.4.9-sos.N` tag 即触发 `publish-release` job（`--prerelease`
+**不加**、`--latest` 加上、**永不被清理**）。发布说明 = `BUILD-INFO.txt` 原文 + 上一个
+正式版以来 `sos-client` 的提交列表。三个硬性约束：
+
+1. **tag 必须与 `sos-client/Cargo.toml` 的 `version` 一致**（`v<版本>-sos.<N>`）。
+   `app::constants::VERSION` 就是 `env!("CARGO_PKG_VERSION")`，会作为 `PeerInfo.version`
+   上报并驱动控制端特性开关 —— 版本号标错会直接改变控制端行为，所以 job 里有闸门，
+   不一致直接失败。**不要为了发版去改 Cargo 版本**：SOS 刻意停在 1.4.9（见 `AGENTS.md` §5），
+   序号放在 tag 的 `-sos.N` 后缀里。
+2. **tag 由人推**，job 用 `gh release create --verify-tag`，不会自己造 tag。
+3. Nightly 的 `if` **排除了 tag 推送**：打正式版不会顺带发一个 nightly。
+
+```powershell
+# 发一个正式版（N 递增）
+git tag v1.4.9-sos.1 && git push origin v1.4.9-sos.1
+# 推错了：删 tag 后重推（release 也要一起删）
+gh release delete v1.4.9-sos.1 --yes --cleanup-tag
+```
 
 **首次为什么慢**：缓存是空的，其中 **30-40 分钟用于编 FFmpeg 依赖**（含 AMF/NVENC/QSV 特性）
 + libvpx/aom/libyuv/opus。**首次整体运行更久**：依赖之外还要从源码编整个 librustdesk（含
