@@ -63,7 +63,11 @@ permissions:
 concurrency:
   # 同一分支 / PR 上新的运行取消旧的：中间提交的产物没人要，还白占一条 FFmpeg 构建。
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # **tag 上绝不取消**：GitHub 的 push 事件投递有明显延迟（实测同一次推送的两个
+  # 事件分别延迟到 9 分钟和 11 分钟后才创建运行），若 tag 也 cancel-in-progress，
+  # 后到的排队事件会把正在跑的发布构建顶掉 —— 实测 v1.4.9-sos.1 连续两次被取消。
+  # 正式发布宁可多跑一次构建，也不能让「发版运行被自己取消」。
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   # LLVM/libclang 的版本来源；Rust 版本**不在这里**（见 sos-client/rust-toolchain.toml）。
