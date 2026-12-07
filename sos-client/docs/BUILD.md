@@ -89,7 +89,37 @@ vcpkg 相关的三个开关，按场景选一个：
 | 已有现成 vcpkg 树 | `cargo xtask --vcpkg-root D:\vcpkg`（等价于设 `VCPKG_ROOT`） |
 | 临时换 baseline 验证 | `cargo xtask --vcpkg-commit <SHA>`（覆盖清单里的 baseline，不改文件） |
 | 自己管 vcpkg / 已装好 | `cargo xtask --no-deps`（跳过安装，但仍只读探测环境并写进 BUILD-INFO） |
-| 已有一份树、想强制对齐清单 | `cargo xtask deps --force`（静态库齐了也照 `vcpkg.json` 同步；已一致时是空操作） |
+| 怀疑已装树损坏 / ABI 混乱 | `cargo xtask deps --force`（先删 `installed/<triplet>` 再重装，慢） |
+| 明知版本不一致仍要编 | `cargo xtask --allow-mismatched-vcpkg`（见下「检出必须等于 baseline」） |
+
+### 检出必须等于 baseline（2026-12 事故的防线）
+
+`vcpkg.json` 的 baseline 只对**用它的那棵树**生效：如果 `VCPKG_ROOT` 指着另一份检出，
+装出来的就是那份检出自己的 port 版本。**文件齐 ≠ 版本对** —— 这条以前没被检查。
+
+实测后果（2026-12-08）：本机 `VCPKG_ROOT=D:\code\vcpkg` 停在旧提交，装的是
+libvpx **1.15.2** / aom 3.12.1 / libyuv 1857；而清单 baseline 要 libvpx **1.16.0** /
+aom 3.13.3 / libyuv 1916。`ensure()` 只检查 `vpx.lib` 等文件在不在，于是「依赖就绪」
+直接放行 → 本地编出的 `.text` 与 CI 发布版差 **190 KB**：测试用一套依赖、发布用另一套。
+
+另外，**安装本身每次都跑**（和上游 `build.py` / CI 一样）：`vcpkg install` 会按 ABI 哈希
+（端口配方 + 三元组 + 编译器）判断哪些包要重装，已一致时是空操作。所以「静态库齐全但由
+上一代编译器编出」这种更隐蔽的漂移也会被纠正 —— 只看 `.lib` 在不在是发现不了的。
+
+`cargo xtask` 还会比对「检出提交」与「baseline」，并按这棵树**是谁的**分别处置：
+
+| 树来源 | 不一致时 |
+| --- | --- |
+| 工作区内 `.sos-build\vcpkg`（自管） | 自动 `checkout` 到 baseline 再装，无人值守即可对齐 |
+| `--vcpkg-root` / `VCPKG_ROOT`（外部） | **拒绝构建**，并说明这棵树停在哪个提交、清单要哪个；不动它（可能被别的项目共用） |
+| 外部树且没有 git 检出（缓存恢复的裸 `installed/`） | 无法核对，沿用并提示 |
+
+放行办法只有一个显式开关：`--allow-mismatched-vcpkg`（产物不再等于发布版，日志里会写明）。
+`cargo xtask doctor` 会把不一致列为**未通过项**，退出码 1。
+
+> 这也是照上游的做法：上游每次构建都无条件跑 `vcpkg install`，让 vcpkg 用 ABI 哈希
+> 判断哪些包要重装，而不是「看文件在不在」；它另外用 `VCPKG_COMMIT_ID` 把工具提交也钉住。
+> 我们保留自己的一套（xtask + baseline），但补上了同样的「版本必须对得上」这条。
 
 **只编 Release**：`vcpkg-triplets/x64-windows-static.cmake` 用同名 overlay 三元组覆盖内置的
 `x64-windows-static`，设 `VCPKG_BUILD_TYPE release`。内置三元组会把每个包**编两遍**
@@ -192,7 +222,8 @@ WebRTC 等），所以工作流给构建步骤 90 分钟上限、job 120 分钟�
 | `rustup show active-toolchain` 报 `toolchain ... is not installed` | `rust-toolchain.toml` 钉的版本还没装，而 `show` 只显示不安装 | `rustup toolchain install`（不带参数，在 `sos-client` 内执行） |
 | vcpkg 拉取失败（clone / fetch / 下载 vcpkg.exe 报网络错） | 代理或离线 | 设 `HTTPS_PROXY`；xtask 对下载有 3 次重试，仍失败则 `--vcpkg-root` 指向已装好的 vcpkg（可配 `--no-deps`） |
 | `cargo xtask` 卡在 `vcpkg install` 很久 | 首次编 FFmpeg，属正常 | 等；构建日志在 `<vcpkg>\buildtrees\`。想单独先装：`cargo xtask deps` |
-| `doctor` 提示「vcpkg 检出不在 baseline 上」 | 复用了别的检出（`VCPKG_ROOT` 指向旧树） | 要对齐清单：`cargo xtask deps --force`；要逐字节复现：`--vcpkg-root` 到干净目录 |
+| `doctor` 提示「vcpkg 检出不在 baseline 上」 | 复用了别的检出（`VCPKG_ROOT` 指向旧树），或该树不是 git 检出 | 去掉 `VCPKG_ROOT` 让 xtask 自备一份（推荐）；或 `--vcpkg-root` 到干净目录；确认要混用再加 `--allow-mismatched-vcpkg` |
+| 冷装依赖报 `curl operation failed with error code 35 (SSL connect error)`，卡在某个 port 的 `vcpkg_download_distfile` | 该 port 从 `raw.githubusercontent.com` 取文件，而本机连不上它（无代理时常见） | 配代理（`HTTPS_PROXY=http://127.0.0.1:<端口>`，注意是 `http://` 前缀）；或把已有的 `installed/` 树整份搬到 `.sos-build/vcpkg/installed` 复用（`vcpkg.exe` 会被缓存，不必重下） |
 | UPX 被安全软件拦 / `upx -t` 失败 | 杀软启发式拦截（UPX 壳 + 远程控制程序是经典组合） | `cargo xtask --no-upx` 出未压缩版；或把 `tools\upx\` 加白名单 |
 | `no such command: xtask` | 没在 `sos-client` 目录里执行 | `cd sos-client` 后重试（别名只在本目录生效） |
 

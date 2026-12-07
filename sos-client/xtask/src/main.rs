@@ -1159,8 +1159,10 @@ struct Options {
     no_upx_fetch: bool,
     /// 跳过静态依赖准备（自己管 vcpkg 的人用）
     no_deps: bool,
-    /// 即使静态库已存在也按 manifest 同步（版本漂移时用）
+    /// 先删掉 installed/<triplet> 再重装（安装本身每次都跑，这里是「不信任现有树」）
     force: bool,
+    /// 允许用与 vcpkg.json baseline 不一致的外部 vcpkg 树构建（产物不再等于发布版）
+    allow_mismatched_vcpkg: bool,
     lzma: bool,
     level: Level,
     out_dir: Option<String>,
@@ -1184,6 +1186,7 @@ impl Options {
             no_upx_fetch: false,
             no_deps: false,
             force: false,
+            allow_mismatched_vcpkg: false,
             lzma: true,
             level: Level::Best,
             out_dir: None,
@@ -1202,6 +1205,7 @@ impl Options {
                 "deps" => opts.mode = Mode::Deps,
                 "--no-deps" => opts.no_deps = true,
                 "--force" => opts.force = true,
+                "--allow-mismatched-vcpkg" => opts.allow_mismatched_vcpkg = true,
                 "--vcpkg-root" => {
                     let v = args.next().ok_or("--vcpkg-root 需要一个路径")?;
                     opts.vcpkg_root = Some(v);
@@ -1273,6 +1277,7 @@ impl Options {
             no_upx_fetch: false,
             no_deps: false,
             force: false,
+            allow_mismatched_vcpkg: false,
             lzma: true,
             level: Level::Best,
             out_dir: None,
@@ -1314,7 +1319,9 @@ cargo xtask —— sos-client 发布构建（依赖准备 + 编译 + 复制 + UP
 
 选项：
   --no-deps               跳过静态依赖准备（自己管 vcpkg 时用）
-  --force                 即使静态库已存在也按 vcpkg.json 同步（版本漂移时用）
+  --force                 先删掉已装树再重装（怀疑依赖损坏 / ABI 混乱时用）
+ --allow-mismatched-vcpkg 允许用与 vcpkg.json baseline 不一致的外部 vcpkg 树
+                         （默认拒绝：那种产物和发布版不是同一套依赖）
   --vcpkg-root <PATH>     vcpkg 检出目录；缺省先看 VCPKG_ROOT，再看 .sos-build/vcpkg
   --vcpkg-commit <SHA>    覆盖 vcpkg.json 里的 baseline（默认用 manifest 钉的那个提交）
   --no-upx                只复制不压缩

@@ -143,17 +143,17 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # 只缓存已装树与下载缓存；vcpkg 检出本身由 xtask 按 baseline 重建（几秒钟），
-          # 不值得占缓存额度。
+          # 不值得占缓存额度。`vcpkg.exe` 也一并缓存 —— 安装现在每轮都跑（让 vcpkg 用
+          # ABI 哈希核对），不缓存它就得每轮重下一次。
           #
-          # 刻意不配 restore-keys：xtask 判断静态依赖是否就绪只看 .lib 在不在，一旦命中
-          # 一份**旧依赖版本**的 installed 树，它会认为依赖已就绪而跳过 vcpkg install，
-          # 产物就用到与 vcpkg.json 不一致的库 —— 那正好毁掉「可复现」。所以只认精确 key：
-          # vcpkg.json 或 overlay port 一改就是全新 key，走一次冷装；平时命中精确 key 就是
-          # 秒级恢复。重编 FFmpeg 的开销由上面的 VCPKG_BINARY_SOURCES（x-gha 二进制缓存）
-          # 兜底，不需要靠 restore-keys 省时间。
+          # 仍然刻意不配 restore-keys：命中一份旧 baseline 的 installed 树虽然会被 xtask
+          # 的版本校验拦下、或者被 vcpkg 的 ABI 哈希纠正，但那等于白跑一次冷装。只认精确
+          # key：vcpkg.json 或 overlay port 一改就是全新 key。重编 FFmpeg 的开销由上面的
+          # VCPKG_BINARY_SOURCES（x-gha 二进制缓存）兜底。
           path: |
             sos-client/.sos-build/vcpkg/installed
             sos-client/.sos-build/vcpkg/downloads
+            sos-client/.sos-build/vcpkg/vcpkg.exe
           # key 必须覆盖所有会改变已装库的东西：清单、overlay 端口、以及 overlay 三元组
           # （三元组内容进 vcpkg 的 ABI 哈希，漏掉它就会命中一份用别的编法装出来的树）。
           key: vcpkg-${{ runner.os }}-${{ hashFiles('sos-client/vcpkg.json', 'sos-client/vcpkg/**', 'sos-client/vcpkg-triplets/**') }}

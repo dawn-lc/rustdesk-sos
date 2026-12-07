@@ -256,9 +256,10 @@ cargo xtask                              # 默认：准备静态依赖 + best + 
 cargo xtask doctor                       # 只做环境自检（不下载 / 不安装 / 不编译）
 cargo xtask deps                         # 只准备 vcpkg 静态依赖（幂等；首次编 FFmpeg 约 30-40 分钟）
 cargo xtask --no-deps                    # 跳过依赖准备（自己管 vcpkg）
-cargo xtask deps --force                 # 已有静态库也按 vcpkg.json 强制同步
+cargo xtask deps --force                 # 先删已装树再重装（怀疑依赖损坏时用）
 cargo xtask --vcpkg-root D:\vcpkg        # 用现成的 vcpkg 检出
 cargo xtask --vcpkg-commit <SHA>         # 覆盖 vcpkg.json 里的 baseline
+cargo xtask --allow-mismatched-vcpkg     # 允许用版本不一致的外部 vcpkg 树（产物≠发布版）
 cargo xtask --no-upx                     # 只复制不压缩
 cargo xtask --out-dir out                # 换个输出目录
 cargo xtask --level fast                 # 压缩等级 best|normal|fast

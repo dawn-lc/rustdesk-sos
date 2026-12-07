@@ -321,6 +321,11 @@ cargo 还不回收历史 hash 产物，大重构做几十轮仍会涨到几十 G
 - **签名必须在压缩之后**（UPX 改写 PE 布局）。
 - `build.rs` 每次编译先 `taskkill /f /im rustdesk-sos.exe`，否则链接失败。
 
+**vcpkg 检出必须等于 `vcpkg.json` 的 baseline。** 外部树（`--vcpkg-root` / `VCPKG_ROOT`）
+停在别的提交时 `cargo xtask` **拒绝构建**（`--allow-mismatched-vcpkg` 可放行，产物不等于
+发布版）；自管的 `.sos-build/vcpkg` 会自动 checkout 对齐。**不要退回到「看 `.lib` 在不在」的判断** —— 文件齐、版本旧时会让本地编出一套与发布版不同的依赖（实测 `.text` 差 190 KB，
+libvpx 1.15.2 vs 1.16.0）。详见 [`docs/BUILD.md`](docs/BUILD.md) §4。
+
 ### UPX 策略（用户明确要求，不要改回钉死）
 
 - **禁止**在源码中写死版本号或 sha256：UPX 发布安全修复后，钉死会让构建长期停在

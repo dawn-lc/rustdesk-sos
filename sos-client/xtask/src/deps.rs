@@ -276,6 +276,8 @@ pub struct Env {
     pub libclang: Option<(PathBuf, Option<String>)>,
     pub git: Option<String>,
     pub vcpkg_root: PathBuf,
+    /// 这棵树是谁提供的（决定能不能改写它）
+    pub tree_source: TreeSource,
     /// 当前检出的 vcpkg 提交
     pub vcpkg_commit: Option<String>,
     pub vcpkg_version: Option<String>,
@@ -377,16 +379,26 @@ impl Env {
             let ready = repo.join("libs/hbb_common/Cargo.toml").is_file();
             println!("子模块      : {}", if ready { "已初始化" } else { "缺失" });
         }
-        // 检出不等于 baseline 时，已装好的静态库来自另一版 port —— 能编，
-        // 但和「按本清单从零装一遍」的结果可能不完全一致，值得在报告里说清楚。
-        let drift = match (&self.vcpkg_commit, &self.baseline) {
-            (Some(head), Some(base)) => head != base,
-            _ => false,
-        };
+        // 检出不等于 baseline 时，已装好的静态库来自另一版 port —— 编出来的机器码和
+        // 发布版不是同一套依赖。怎么处理取决于这棵树是谁的，所以这里只陈事实，
+        // 处置建议由 doctor 的「问题清单」按 tree_source 给出（自管→对齐，外部→拒绝）。
+        let drift = matches!((&self.vcpkg_commit, &self.baseline), (Some(head), Some(base)) if head != base);
         if drift {
-            println!("注意        : vcpkg 检出不在 vcpkg.json 的 baseline 上；现有静态库按检出装出。");
-            println!("              要和清单对齐：cargo xtask deps --force（会重编不匹配的包）");
+            println!(
+                "注意        : 检出 {} ≠ baseline {}；现有静态库是按检出装出的，与清单不一致。",
+                short_commit(self.vcpkg_commit.as_deref()),
+                short_commit(self.baseline.as_deref()),
+            );
         }
+    }
+}
+
+/// 提交号只显示前 7 位；没有时给个字面量。
+fn short_commit(value: Option<&str>) -> String {
+    match value {
+        Some(v) if v.len() > 7 => v[..7].to_string(),
+        Some(v) => v.to_string(),
+        None => "未知".to_string(),
     }
 }
 
@@ -403,6 +415,103 @@ fn describe_path_version(value: &Option<(PathBuf, Option<String>)>) -> String {
         Some((path, None)) => path.display().to_string(),
         None => "未找到".to_string(),
     }
+}
+
+/// vcpkg 检出从哪来 —— 决定我们敢不敢改写它。
+///
+/// 工作区内那棵（`.sos-build/vcpkg`）是我们自己的，可以随意 checkout/重建；
+/// 外部那两棵是别人的（可能同时被别的项目用着），只能读、不能改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSource {
+    /// 工作区内默认位置，我们自己管
+    Managed,
+    /// `--vcpkg-root` 显式指定
+    Explicit,
+    /// 环境变量 `VCPKG_ROOT` 指定（IDE / 系统里配的，最容易被忽略）
+    Environment,
+}
+
+impl TreeSource {
+    pub fn is_managed(self) -> bool {
+        self == TreeSource::Managed
+    }
+
+    /// 报告里怎么称呼它。
+    pub fn label(self) -> &'static str {
+        match self {
+            TreeSource::Managed => "工作区内（自管）",
+            TreeSource::Explicit => "--vcpkg-root 指定",
+            TreeSource::Environment => "环境变量 VCPKG_ROOT 指定",
+        }
+    }
+}
+
+/// 检出提交与 baseline 的关系 → 该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaselineAction {
+    /// 已在 baseline 上，直接装
+    Ok,
+    /// 我们自己的树，可以 checkout 到 baseline
+    Align,
+    /// 外部树且不一致：拒绝（除非 --allow-mismatched-vcpkg）
+    Refuse,
+    /// 看不出提交（不是 git 检出 / 缓存恢复的裸 installed），无法校验
+    Unknown,
+}
+
+/// 由「树来源 + 检出提交 + baseline + 是否显式放行」判定动作。
+///
+/// 抽成纯函数是因为这是本项目栽过的坑：`D:\code\vcpkg` 是环境变量指过来的旧树
+/// （libvpx 1.15.2），而 vcpkg.json 的 baseline 要 1.16.0。当时 `ensure()` 只检查
+/// `.lib` 文件在不在，于是「依赖就绪」直接放行，本地编出来的机器码与 CI 发布版
+/// 差 190 KB —— 测试用一套依赖、发布用另一套。
+pub fn baseline_action(
+    source: TreeSource,
+    tree_commit: Option<&str>,
+    baseline: Option<&str>,
+    allow_mismatched: bool,
+) -> BaselineAction {
+    let Some(base) = baseline.filter(|b| !b.is_empty()) else {
+        // 清单里没钉 baseline：无从校验，按原样走。
+        return BaselineAction::Ok;
+    };
+    let Some(head) = tree_commit.filter(|c| !c.is_empty()) else {
+        // 缓存恢复的裸 installed/ 没有 .git：我们自己的树可以重建仓库后对齐，
+        // 别人的树不能动，只能认命继续。
+        return if source.is_managed() {
+            BaselineAction::Align
+        } else {
+            BaselineAction::Unknown
+        };
+    };
+    if head.eq_ignore_ascii_case(base) {
+        return BaselineAction::Ok;
+    }
+    // 自己的树：对齐是免费的（checkout 一下），不给「放行」留口子 —— 放行是给
+    // 外部树用的，那里我们无权改写，才需要在「拒绝」和「认命」之间选。
+    if source.is_managed() {
+        return BaselineAction::Align;
+    }
+    if allow_mismatched {
+        return BaselineAction::Ok;
+    }
+    BaselineAction::Refuse
+}
+
+/// 这次用的 vcpkg 检出是谁提供的（与 [`resolve_vcpkg_root`] 的优先级一一对应）。
+pub fn tree_source(opts: &Options) -> TreeSource {
+    if opts
+        .vcpkg_root
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty())
+    {
+        return TreeSource::Explicit;
+    }
+    if non_empty_var("VCPKG_ROOT").is_some() {
+        return TreeSource::Environment;
+    }
+    TreeSource::Managed
 }
 
 /// 决定这次用哪份 vcpkg：显式参数 > VCPKG_ROOT > 工作区内默认位置。
@@ -478,6 +587,7 @@ pub fn detect(project_root: &Path, opts: &Options) -> Env {
             .and_then(|repo| git_output(repo, &["status", "--porcelain"]).ok())
             .map(|s| !s.trim().is_empty()),
         vcpkg_root,
+        tree_source: tree_source(opts),
         hwcodec,
     }
 }
@@ -502,6 +612,28 @@ pub fn doctor(project_root: &Path, opts: &Options) -> Result<(), String> {
             "vcpkg 静态依赖不完整（缺 {}）：cargo xtask deps",
             env.missing_libs.join(", ")
         ));
+    }
+    match baseline_action(
+        env.tree_source,
+        env.vcpkg_commit.as_deref(),
+        env.baseline.as_deref(),
+        opts.allow_mismatched_vcpkg,
+    ) {
+        BaselineAction::Refuse => problems.push(format!(
+            "vcpkg 检出不在 baseline 上（{} 停在 {}，清单要 {}）：这棵树是{}，\
+             本工具不会改写它。去掉 VCPKG_ROOT 让 xtask 自备一份，加 --allow-mismatched-vcpkg 放行，\n             或用 --no-deps 按现有树直接编（后两者产物都不等于发布版）",
+            env.vcpkg_root.display(),
+            short_commit(env.vcpkg_commit.as_deref()),
+            short_commit(env.baseline.as_deref()),
+            env.tree_source.label(),
+        )),
+        BaselineAction::Align => println!(
+            "注意        : vcpkg 检出与 baseline 不一致，下次构建会把它对齐（自管的树，会 checkout）。"
+        ),
+        BaselineAction::Unknown => println!(
+            "注意        : 这棵外部 vcpkg 树没有 git 检出，无法核对版本；沿用它的静态库。"
+        ),
+        BaselineAction::Ok => {}
     }
 
     if problems.is_empty() {
@@ -531,16 +663,47 @@ pub fn ensure(project_root: &Path, opts: &Options) -> Result<Env, String> {
             problems.join("\n  - ")
         ));
     }
-    // 静态库齐了就够编译，直接过 —— 换机器/CI 时它们通常不齐，会走下面的安装。
-    // --force 用于「库里已有一份、但想让它和 vcpkg.json 完全对齐」的场景：
-    // vcpkg 自己会判断哪些包该重编，已经一致时它也是空操作。
-    if env.missing_libs.is_empty() && !opts.force {
-        return Ok(env);
+    // **不能只看「.lib 在不在」**：文件齐、版本旧时 vcpkg 会乐得跳过安装，于是本地
+    // 编出一套与 CI 发布版不同的依赖（实测 .text 差 190 KB）。这里额外校验检出提交
+    // 是否就是 vcpkg.json 钉的 baseline，不一致就走下面重新对齐。
+    let action = baseline_action(
+        env.tree_source,
+        env.vcpkg_commit.as_deref(),
+        env.baseline.as_deref(),
+        opts.allow_mismatched_vcpkg,
+    );
+    if action == BaselineAction::Refuse {
+        let mut msg = format!(
+            "vcpkg 检出不在 vcpkg.json 的 baseline 上，拒绝用它构建：\n  \
+             树：{}（{}）\n  \
+             检出：{}\n  \
+             baseline：{}",
+            env.vcpkg_root.display(),
+            env.tree_source.label(),
+            env.vcpkg_commit.as_deref().unwrap_or("未知"),
+            env.baseline.as_deref().unwrap_or("未知"),
+        );
+        msg.push_str(
+            "\n\n这棵树是外部提供的（可能是别的项目在共用），本工具不会改写它。四选一：\n  \
+             1. 让 xtask 自己准备一份：去掉环境变量 VCPKG_ROOT 再跑（首次约 30-40 分钟，之后有缓存）\n  \
+             2. 用 --vcpkg-root 指向另一份 vcpkg\n  \
+             3. 确认就是要混用时加 --allow-mismatched-vcpkg（产物将与发布版不一致）\n  \
+             4. --no-deps：完全不碰依赖，用现有树直接编（等于自己管依赖，产物同样不等于发布版）",
+        );
+        return Err(msg);
     }
-
+    // **每次都让 vcpkg 自己核对，不靠「文件在不在」判断。** 上游 build.py 与 CI 也是
+    // 无条件跑 `vcpkg install`：它按 ABI 哈希（端口配方 + 三元组 + 编译器）判断哪些包
+    // 需要重装，已一致时是空操作（几秒）。只看 .lib 存在会漏掉「版本对但 ABI 不同」
+    // 的情况 —— 例如 CI 缓存恢复的 installed/ 由上一代 MSVC 编出。
     crate::step("准备 vcpkg 静态依赖");
     println!("vcpkg 根目录：{}", env.vcpkg_root.display());
-    println!("缺失：{}", env.missing_libs.join(", "));
+    println!("来源：{}", env.tree_source.label());
+    if env.missing_libs.is_empty() {
+        println!("静态库：齐（仍让 vcpkg 核对版本与 ABI）");
+    } else {
+        println!("缺失：{}", env.missing_libs.join(", "));
+    }
 
     let commit = opts
         .vcpkg_commit
@@ -552,7 +715,28 @@ pub fn ensure(project_root: &Path, opts: &Options) -> Result<Env, String> {
         .ok_or_else(|| {
             "没有可用的 vcpkg 提交：vcpkg.json 里缺少 baseline，且没给 --vcpkg-commit".to_string()
         })?;
-    prepare_vcpkg(&env.vcpkg_root, &commit)?;
+    // **只改写我们自己的树。** 外部树（`--vcpkg-root` / `VCPKG_ROOT`）可能是别的项目
+    // 正在用的，把它 checkout 到别的提交等于替别人换依赖。放行混用时（允许不一致）
+    // 也只往后走 install，不动它的 git 状态。
+    if env.tree_source.is_managed() {
+        prepare_vcpkg(&env.vcpkg_root, &commit)?;
+    } else if env.vcpkg_commit.as_deref() != Some(commit.as_str()) {
+        println!(
+            "外部 vcpkg 树停在 {}，本次不改写它（避免影响共用它的其它项目）。",
+            env.vcpkg_commit.as_deref().unwrap_or("未知提交")
+        );
+    }
+    // `--force`：安装现在是幂等的、每次都会跑，所以它不再是「要不要装」的开关，
+    // 而是「不信现有这棵树，清掉重来」—— 怀疑 ABI 混乱或安装被中断时用。
+    if opts.force {
+        let dir = install_dir(&env.vcpkg_root);
+        if dir.is_dir() {
+            println!("--force：删除已装树 {} 后重装", dir.display());
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("删除 {} 失败：{e}", dir.display()))?;
+        }
+    }
+
     install_packages(project_root, &env.vcpkg_root)?;
 
     let env = detect(project_root, opts);
@@ -847,4 +1031,89 @@ mod tests {
             );
         }
     }
+
+    // ── 依赖版本对齐（2026-12 实测事故的回归）──
+    //
+    // 现场：环境变量 VCPKG_ROOT 指向一棵旧树（libvpx 1.15.2），而 vcpkg.json 的
+    // baseline 要 1.16.0。旧 ensure() 只看 `.lib` 在不在，于是放行，本地编出的
+    // 机器码与发布版差 190 KB —— 测试用一套依赖、发布用另一套。
+
+    #[test]
+    fn stale_managed_tree_gets_aligned() {
+        // 我们自己的树：版本不对就 checkout，不用人管。
+        assert_eq!(
+            baseline_action(TreeSource::Managed, Some(OLD), Some(BASE), false),
+            BaselineAction::Align
+        );
+    }
+
+    #[test]
+    fn stale_external_tree_is_refused() {
+        // 别人的树：不能改写，只能拒绝，否则产物与发布版不一致。
+        for source in [TreeSource::Environment, TreeSource::Explicit] {
+            assert_eq!(
+                baseline_action(source, Some(OLD), Some(BASE), false),
+                BaselineAction::Refuse,
+                "{source:?} 指向旧版本时必须拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_can_be_allowed_explicitly() {
+        assert_eq!(
+            baseline_action(TreeSource::Environment, Some(OLD), Some(BASE), true),
+            BaselineAction::Ok
+        );
+    }
+
+    #[test]
+    fn allow_flag_does_not_stop_our_own_tree_from_aligning() {
+        // 放行只对外部树有意义：自管树对齐是免费的，不该被它短路成「用旧版本编」。
+        assert_eq!(
+            baseline_action(TreeSource::Managed, Some(OLD), Some(BASE), true),
+            BaselineAction::Align
+        );
+    }
+
+    #[test]
+    fn matching_commit_is_always_ok() {
+        for source in [TreeSource::Managed, TreeSource::Explicit, TreeSource::Environment] {
+            assert_eq!(
+                baseline_action(source, Some(BASE), Some(BASE), false),
+                BaselineAction::Ok
+            );
+            // 大小写不该影响判定（git 输出大小写不保证）。
+            assert_eq!(
+                baseline_action(source, Some(&BASE.to_uppercase()), Some(BASE), false),
+                BaselineAction::Ok
+            );
+        }
+    }
+
+    #[test]
+    fn tree_without_git_history_is_only_rebuilt_when_ours() {
+        // CI 缓存恢复的裸 installed/ 没有 .git：自管的可以重建仓库后对齐，
+        // 别人的不能动，只能沿用（并在报告里说明看不出提交）。
+        assert_eq!(
+            baseline_action(TreeSource::Managed, None, Some(BASE), false),
+            BaselineAction::Align
+        );
+        assert_eq!(
+            baseline_action(TreeSource::Environment, None, Some(BASE), false),
+            BaselineAction::Unknown
+        );
+    }
+
+    #[test]
+    fn manifest_without_baseline_disables_the_check() {
+        // 清单没钉版本时无从校验，保持原来「文件在就过」的行为。
+        assert_eq!(
+            baseline_action(TreeSource::Environment, Some(OLD), None, false),
+            BaselineAction::Ok
+        );
+    }
+
+    const BASE: &str = "9e593bb18ea69cc5095e012465dcd675a822ed0d";
+    const OLD: &str = "b8927a1f9dd394496414668e1d2f94b2559d45a8";
 }
