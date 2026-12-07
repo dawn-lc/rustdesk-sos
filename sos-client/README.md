@@ -325,7 +325,7 @@ rustdesk-sos.exe --manager hbbs.example.com --key <base64-pubkey>
 # 指定中继服务器
 rustdesk-sos.exe --relay hbbr.example.com
 
-# 固定密码（不传则启动时生成一个随机密码，本次运行内不变）
+# 固定密码（不传则启动时生成 6 位数字密码，可从托盘右键「更换密码」）
 rustdesk-sos.exe --password mypassword
 
 # 输出详细日志到控制台与 rustdesk-sos.log
@@ -345,7 +345,7 @@ rustdesk-sos.exe -m hbbs.example.com -r hbbr.example.com -k <base64-pubkey> -p m
 | `--manager <HOST>` | `-m`   | 管理（信令/ID）服务器地址，如 `hbbs.example.com`                     |
 | `--relay <HOST>`   | `-r`   | 中继服务器地址，不指定则用管理服务器下发的；本机可逗号分隔配多台后备 |
 | `--key <BASE64>`   | `-k`   | 管理服务器公钥，自定义服务器时必填                                   |
-| `--password <PWD>` | `-p`   | 固定密码；不传则启动时生成随机密码，**本次运行内不变**（不再随断开刷新）|
+| `--password <PWD>` | `-p`   | 固定密码。传了它就**固定**：托盘不显示密码、也不提供「更换密码」。不传则启动时生成 6 位数字密码，可从托盘右键更换 |
 | `--debug`          | `-d`   | 分配控制台并输出详细日志                                             |
 | `--service`        | `-s`   | 内部使用：主进程以 SYSTEM 身份拉起自身时传入                         |
 
@@ -667,6 +667,22 @@ SOS 与上游的已知差异（都属设计取舍，不是 bug）：
 编码器不支持运行中改画质时（目前只有 vaapi）**别为自定义画质重建编码器** ——
 它不是「QoS 不管自定义画质」的开关，上游自定义画质照样能被压到 0.1x。
 
+### 临时密码与「更换密码」
+
+不传 `--password` 时，启动会生成一个 **6 位数字**密码，显示在托盘 tooltip、托盘菜单和
+双击气泡里（三位一组便于电话里念）。托盘右键「更换密码」会立刻换一个新的：
+
+- 新密码当场用气泡弹给用户 —— 他可能正照着旧密码在念，必须马上看到新的；
+- 同时经控制通道（`ControlMsg::SetPassword`）推给 SYSTEM 子进程，**登录鉴权立即改用新值**；
+- 已在进行的会话不受影响，只影响之后的登录。
+
+**传了 `--password` 就是「用户固定了这一份」**：托盘里两处都不再出现（菜单没有「密码: xxx」
+和「更换密码」，tooltip / 气泡也只显示设备编号）。这份值由命令行/配置文件决定，不该被
+一个托盘按钮悄悄改掉。
+
+⚠️ **断线不会自动轮换密码**，这是刻意的：轮换出来的新密码没法主动告诉用户，而他正照着
+托盘上那个念给电话那头 —— 自动轮换只会把人锁在门外。要换就让他自己点。
+
 ### 文件传输与剪贴板
 
 - **文件传输默认从盘符根开始**（`C:\`、`D:\` …）。这是刻意的：SOS 的场景是运维远程
@@ -762,7 +778,7 @@ src/
 platform/windows.cc  SYSTEM 令牌提升（run-as-system）、安全桌面切换与等待
 .cargo/config.toml  cargo 别名（xtask）
 xtask/              发布构建助手（编译 → 复制到 dist → UPX 压缩 → 校验）
-tools/              本机工具（不入库）：WMI 诊断脚本、可选的 UPX 副本
+tools/              本机工具（不入库）：WMI 诊断脚本、可选的 UPX 副本、A/B 对照用的上游二进制
 dist/               交付物输出目录（不入库）
 tests/              编码/捕获/QoS/CPU 的实测与回归测试（38 个测试二进制）
 ```
@@ -789,35 +805,40 @@ tests/              编码/捕获/QoS/CPU 的实测与回归测试（38 个测�
 拆分、`Stream: Drop`）、采集与码率控制的实测结论、以及一批「不要凭直觉改回去」的坑。
 仓库根的 `AGENTS.md` 属于上游，不要改它。
 
-### 清理 debug 产物（`target/debug` 实测峰值 148.8 GB）
+### 清理 debug 产物（`target/debug` 实测 42.9 GB，历史峰值 148.8 GB）
 
-**一次干净构建就占 29 GB**，而 cargo **不回收**历史 hash 产物，重编几轮就翻几倍：
+**一次干净构建就占 40 GB 量级**，而 cargo **不回收**历史 hash 产物，重编几轮就翻几倍。
+2026-12-08 实测（38 个集成测试二进制 + lib + doctest）：
 
 | 量 | 实测值 |
 | --- | --- |
-| 一次完整构建（含 38 个测试二进制） | **29.1 GB**（deps 24.0 + incremental 3.0 + build 1.5），414 秒 |
-| 其中 `.pdb` | **73 个 / 约 24 GB** —— 每个测试二进制都链接了整个 `librustdesk` + WebRTC + FFmpeg 栈，单个 PDB 约 430 MB |
-| 最大的单个文件 | `librustdesk.lib` 3.1 GB（MSVC 的 import library 也带 debuginfo）、`liblibrustdesk.rlib` 1.1 GB |
-| 重构期间实测峰值 | **148.8 GB / 72336 个文件**：deps 93（pdb 72.6 + rlib 7.8 + exe 6.0 + lib 3.0）+ incremental 50.5（960 个会话目录，同一 crate 有几十个不同 hash）+ build 4.7 |
-| 折算 | ≈ **5 代产物**；同一个测试名有 **10 份**历史 PDB 副本 |
+| `target/debug` 合计 | **42.9 GB / 50164 个文件** |
+| 其中 `deps/` | 28.7 GB / 4706 个文件 |
+| 其中 `incremental/` | 12.2 GB / 18457 个文件 |
+| 其中 `build/` | 1.8 GB / 2506 个文件 |
+| `.pdb` 文件 | **415 个 / 19.1 GB** |
+| 最大的单个文件 | `librustdesk.lib` 0.90 GB、`libhwcodec-*.rlib` 0.19 GB、`rustdesk_sos.pdb` 0.19 GB |
+
+> 历史峰值（更早一轮大重构期间、上游依赖更重时）：**148.8 GB / 72336 个文件**，
+> deps 93 + incremental 50.5 + build 4.7，约 5 代产物。现在的 `42.9 GB` 是**单代**大小。
 
 根因两条，都不是 bug：
 
 1. **debuginfo 太大**：debug 构建带完整 DWARF，而本项目的依赖树是整个 rustdesk +
-   WebRTC + 静态 FFmpeg。每个测试二进制因此都有 ~430 MB 的 PDB。
+   WebRTC + 静态 FFmpeg。每个测试二进制都要链接整个栈，因此都有独立 PDB。
 2. **cargo 只加不减**：`deps/` 与 `incremental/` 都按 hash 累积，旧产物只能靠 `cargo clean`
-   回收。改一次 `src/` 就会重链 38 个测试二进制（新一代 ~29 GB），大重构做几十轮就上百 GB。
+   回收。改一次 `src/` 就会重链 38 个测试二进制（新一代又是 ~43 GB）。
 
 处理方式：
 
-- **日常**：大重构告一段落后跑一次，**只要 39 秒**就能删掉 debug 产物并保留 release：
+- **日常**：大重构告一段落后跑一次，删掉 debug 产物、保留 release（`dist/` 与
+  `target/release` 不受影响）：
 
   ```powershell
   cargo clean --profile dev --manifest-path d:\code\rustdesk\sos-client\Cargo.toml
   ```
 
-  实测 `Removed 72336 files, 148.8GiB total` / 39s，磁盘剩余 168.7 → 308.7 GB。
-  代价是下一次 `cargo test` 要从零编译（实测 414 秒，`-j 4`）。
+  代价是下一次 `cargo test` 要从零编译（实测约 7 分钟，`-j 4`）。
 - **想根治**就把 debuginfo 降级（本项目目前**没有**这么做，因为要牺牲变量级调试）：
   `[profile.dev] debug = 1`（只保留行号表）。PDB 能小一个数量级，backtrace 仍有
   `文件:行号`，但调试器里看不到变量值。是否值得由负责调试的人定。

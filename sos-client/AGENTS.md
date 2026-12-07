@@ -14,7 +14,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | 本文件 | 改代码前必须知道的**规则**：硬约束、目录/模块地图、构建发布、上游依赖、架构要点、日志字段、测试与提交规范 |
-| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / **剪贴板与进程身份** / **命名管道** / CPU / 环境事实。**动手前先读对应主题** |
+| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的**实测结论**：采集 / 硬件编码 / 码率控制 / 码率帧率耦合 / 链路档位 / 关键帧 / 发送队列 / 锁屏 UAC / 输入 / 连接确认弹窗 / **剪贴板与进程身份** / **命名管道** / **临时密码** / CPU / 环境事实。**动手前先读对应主题** |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 刻意留下的行为与系统级限制，**不要当 bug 修** |
 | [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) | 文件传输**契约对照表**：每个 FileAction / FileResponse 的上游处理与回包、任务生命周期顺序约束、泵的驱动方式、已知偏差。**改 `net/file_transfer.rs` 前先读** |
 | [`README.md`](README.md) | 面向人的构建 / 运行 / 部署说明 |
@@ -143,7 +143,7 @@ sos-client/
 ├── vcpkg/ffmpeg/         FFmpeg overlay port（官方 7.1.2 + 上游两个 AMF 补丁）
 ├── vendor/hwcodec/       hwcodec 本地副本（只改「调优项失败」不再致命）
 ├── xtask/                发布构建工具，自带 `[workspace]`，零依赖
-├── tools/                【不入库】UPX 缓存 + 一次性现场诊断脚本
+├── tools/                【不入库】UPX 缓存 + 一次性现场诊断脚本 + A/B 对照用的上游二进制
 ├── dist/                 【不入库】交付物（UPX 压缩后）
 └── target/               【不入库】cargo 原生产物
 ```
@@ -214,7 +214,7 @@ sos_vpx;`，直接链接库，于是按域分层：
 | | `net::rtt` | `src/net/rtt.rs` | RTT 采样 min-filter：`RttFilter` + `RTT_WINDOW`(5) + `MAX_TRUSTED_RTT_MS`；`Session` 持有一个实例而不是 `VecDeque` |
 | | `net::file_transfer` | `src/net/file_transfer.rs` | 文件传输作业管理 |
 | IPC | `ipc::pipe` | `src/ipc/pipe.rs` | 命名管道（主进程 ↔ SYSTEM 子进程） |
-| | `ipc::control` | `src/ipc/control.rs` | 双向控制通道：`ConsentRequest` / `ConsentDecision`（三态）/ `ShowDeviceId` / `Exit` |
+| | `ipc::control` | `src/ipc/control.rs` | 双向控制通道协议：确认请求/决定（三态）、设备编号、剪贴板与 cliprdr 转发、`SetPassword`、`Exit` |
 | | `ipc::shmem` | `src/ipc/shmem.rs` | 跨会话命名（`scoped_name` / `uses_global_namespace` / 特权启用） |
 | 输入 | `input` | `src/input.rs` | 远程鼠标/键盘注入（单文件，无子模块） |
 | 界面 | `ui::consent` | `src/ui/consent.rs` | 连接确认弹窗（Win32 置顶窗口，默认启用；锁屏/UAC 时由调用方跳过） |
@@ -296,9 +296,9 @@ SOS 经 `rustdesk = { path = ".." }` 依赖整个根 crate（连 WebRTC + 静态
 rust-analyzer 又慢又吃内存（实测 11.8 GB）**是正常的**，不是卡住。
 `sos-client/target` 已放进 `files.watcherExclude`。
 
-### `target/debug` 会疯涨（实测峰值 148.8 GB）
+### `target/debug` 会疯涨（实测 42.9 GB/次，历史峰值 148.8 GB）
 
-一次完整构建（含 38 个测试二进制）就 **29.1 GB**，cargo 还不回收历史 hash 产物，
+一次完整构建（含 38 个测试二进制）就 **42.9 GB**，cargo 还不回收历史 hash 产物，
 大重构做几十轮就过百 GB。清理命令、成因分析与防复发选项见
 [`README.md`](README.md)「清理 debug 产物」一节。
 
