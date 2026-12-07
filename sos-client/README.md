@@ -805,41 +805,38 @@ tests/              编码/捕获/QoS/CPU 的实测与回归测试（38 个测�
 拆分、`Stream: Drop`）、采集与码率控制的实测结论、以及一批「不要凭直觉改回去」的坑。
 仓库根的 `AGENTS.md` 属于上游，不要改它。
 
-### 清理 debug 产物（`target/debug` 实测 42.9 GB，历史峰值 148.8 GB）
+### 清理 debug 产物（`target/debug`）
 
-**一次干净构建就占 40 GB 量级**，而 cargo **不回收**历史 hash 产物，重编几轮就翻几倍。
-2026-12-08 实测（38 个集成测试二进制 + lib + doctest）：
+**dev profile 只服务 `cargo test` / `cargo check`，从不产出交付物**（交付物来自
+`cargo xtask` 的 release 构建，`dist/` 与 `target/release` 都不受影响）。本项目
+**不生成调试信息**：`Cargo.toml` 里 `[profile.dev] debug = false`。
 
-| 量 | 实测值 |
-| --- | --- |
-| `target/debug` 合计 | **42.9 GB / 50164 个文件** |
-| 其中 `deps/` | 28.7 GB / 4706 个文件 |
-| 其中 `incremental/` | 12.2 GB / 18457 个文件 |
-| 其中 `build/` | 1.8 GB / 2506 个文件 |
-| `.pdb` 文件 | **415 个 / 19.1 GB** |
-| 最大的单个文件 | `librustdesk.lib` 0.90 GB、`libhwcodec-*.rlib` 0.19 GB、`rustdesk_sos.pdb` 0.19 GB |
+为什么必须关：这个依赖树是整个 rustdesk + WebRTC + 静态 FFmpeg，38 个测试二进制每个
+都要链接一遍整个栈，调试信息会被复制 38 份。实测对比（2026-12-08，同一份代码）：
 
-> 历史峰值（更早一轮大重构期间、上游依赖更重时）：**148.8 GB / 72336 个文件**，
-> deps 93 + incremental 50.5 + build 4.7，约 5 代产物。现在的 `42.9 GB` 是**单代**大小。
+| dev profile | `target/debug` | 文件数 | 其中 `.pdb` |
+| --- | --- | --- | --- |
+| `debug = 1`（只保留行号表） | **42.9 GB** | 50164 | 415 个 / 19.1 GB |
+| `debug = false`（当前） | **10.98 GB**（`cargo test --no-run` 后）<br>**15.26 GB**（再跑完整个测试套件后） | 20270 | 280 个 / 4.40 GB |
 
-根因两条，都不是 bug：
+省掉约 **64%**。剩下的 4.4 GB PDB 是 MSVC 链接器给自己 exe 产的**符号表**（每个
+80–100 MB），不受 `profile.debug` 控制；再压下去要靠删链接器参数，不值得。
 
-1. **debuginfo 太大**：debug 构建带完整 DWARF，而本项目的依赖树是整个 rustdesk +
-   WebRTC + 静态 FFmpeg。每个测试二进制都要链接整个栈，因此都有独立 PDB。
-2. **cargo 只加不减**：`deps/` 与 `incremental/` 都按 hash 累积，旧产物只能靠 `cargo clean`
-   回收。改一次 `src/` 就会重链 38 个测试二进制（新一代又是 ~43 GB）。
+**代价**：非 panic 的崩溃（访问违例等）backtrace 里不再有 `文件:行号`。panic 不受
+影响 —— `app::run` 的 panic hook 自己打印 `PanicInfo::location()`。本项目排查靠日志
+（§诊断日志）而不是调试器，所以这个代价可以接受。
 
-处理方式：
+即便如此，`deps/` 与 `incremental/` 仍然**只加不减**（按 hash 累积），大重构做几十轮
+照样会涨到几十 GB。告一段落后清一次：
 
-- **日常**：大重构告一段落后跑一次，删掉 debug 产物、保留 release（`dist/` 与
-  `target/release` 不受影响）：
+```powershell
+cargo clean --profile dev --manifest-path d:\code\rustdesk\sos-client\Cargo.toml
+```
 
-  ```powershell
-  cargo clean --profile dev --manifest-path d:\code\rustdesk\sos-client\Cargo.toml
-  ```
+实测一次约 40 秒、回收数十 GB；代价是下一次 `cargo test` 要从零编译（约 3.5 分钟，
+`-j 4`；关掉调试信息后比原来的 7 分钟快了一半）。
 
-  代价是下一次 `cargo test` 要从零编译（实测约 7 分钟，`-j 4`）。
-- **想根治**就把 debuginfo 降级（本项目目前**没有**这么做，因为要牺牲变量级调试）：
-  `[profile.dev] debug = 1`（只保留行号表）。PDB 能小一个数量级，backtrace 仍有
-  `文件:行号`，但调试器里看不到变量值。是否值得由负责调试的人定。
-- 别用 `git clean -xdf` 代替：它会把 `dist/`（交付物）和 `tools/upx/`（UPX 缓存）一起删掉。
+> 历史峰值留档：更早一轮大重构期间，`debug = 2` 且上游依赖更重时，`target/debug` 曾到过
+> **148.8 GB / 72336 个文件**（约 5 代产物）。现在的单代大小见上表。
+
+别用 `git clean -xdf` 代替：它会把 `dist/`（交付物）和 `tools/upx/`（UPX 缓存）一起删掉。

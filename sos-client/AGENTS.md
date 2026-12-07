@@ -296,10 +296,10 @@ SOS 经 `rustdesk = { path = ".." }` 依赖整个根 crate（连 WebRTC + 静态
 rust-analyzer 又慢又吃内存（实测 11.8 GB）**是正常的**，不是卡住。
 `sos-client/target` 已放进 `files.watcherExclude`。
 
-### `target/debug` 会疯涨（实测 42.9 GB/次，历史峰值 148.8 GB）
+### `target/debug` 会疯涨（dev profile 已关调试信息：42.9 → 15 GB）
 
-一次完整构建（含 38 个测试二进制）就 **42.9 GB**，cargo 还不回收历史 hash 产物，
-大重构做几十轮就过百 GB。清理命令、成因分析与防复发选项见
+`[profile.dev] debug = false` 之后一次完整构建（38 个测试二进制）约 **11–15 GB**（关之前 42.9 GB）；
+cargo 还不回收历史 hash 产物，大重构做几十轮仍会涨到几十 GB。清理命令、成因分析与防复发选项见
 [`README.md`](README.md)「清理 debug 产物」一节。
 
 ---

@@ -176,15 +176,22 @@ webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "49c89bd8d30e6e62e4c1a96cee38fdc11f79ef63" }
 
 
-# debug 构建只保留行号表（`debug = 1`），不生成变量级 DWARF。
+# dev profile 只服务 `cargo test` / `cargo check`，**从不产出交付物**（交付物来自
+# `cargo xtask` 的 release 构建），所以完全不需要调试信息。
 #
-# 本项目从不在调试器里单步看变量：排查全靠日志（§8）与 panics 的 backtrace，
-# 而 `debug = 2`（默认）会让每个测试二进制产出 ~430 MB 的 PDB —— 36 个测试就是
-# 24 GB/代，加上 cargo 不回收历史 hash 产物，几天就能把 target/debug 撑到 150 GB。
-# 实测（2026-11）：`debug = 2` 一代 29.1 GB → 改成 1 后见 README「清理 debug 产物」。
-# backtrace 仍有 `文件:行号`，只是调试器里看不到变量值。
+# 为什么彻底关掉而不是留着 `debug = 1`（行号表）：这个依赖树是整个 rustdesk + WebRTC +
+# 静态 FFmpeg，38 个测试二进制每个都要链接一遍整个栈，行号表也会让 PDB 大到几 GB。
+# 实测（2026-12-08，38 个测试二进制）：`debug = 1` 一代 **42.9 GB**（.pdb 415 个/19.1 GB）；
+# 改成 `false` 后 **10.98 GB**（`cargo test --no-run` 后）/ **15.26 GB**（再跑完测试套件），
+# 省约 64%。剩的 4.4 GB PDB 是 MSVC 给自己 exe 产的符号表，不受本项控制。
+#
+# `cargo test` 用的是 `test` profile，它默认继承 `dev`，所以改这里对测试同样生效。
+# release 不受影响（交付物来自 `cargo xtask`，`dist/` 与 `target/release` 都没变）。
+#
+# 代价：非 panic 的崩溃（访问违例等）backtrace 里不再有 `文件:行号`。
+# panic 不受影响 —— `app::run` 的 panic hook 自己打印 `PanicInfo::location()`。
 [profile.dev]
-debug = 1
+debug = false
 [profile.release]
 opt-level = "s"
 lto = true
