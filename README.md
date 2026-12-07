@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **本仓库用于 RustDesk SOS 精简受控端，不是上游 RustDesk 的默认说明。**
+> 构建、运行、发布与设计文档全部在 **[`sos-client/README.md`](sos-client/README.md)**。
+> 下文是上游 RustDesk 的原始 README，仅作参考。
+>
+> **This fork is for RustDesk SOS, a stripped-down Windows-only controlled endpoint.**
+> See **[`sos-client/README.md`](sos-client/README.md)** for build / run / release docs.
+> The rest of this file is the upstream RustDesk README, kept for reference.
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •

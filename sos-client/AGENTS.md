@@ -30,12 +30,22 @@
 | 约束 | 说明 |
 | --- | --- |
 | **默认不改上游** | 新改动一律落在 `sos-client/`。需要上游行为改变时优先在 SOS 侧包一层或绕开（`capture::dxgi`/`video::vpx`/`app::cpu` 都是这么来的）。 |
-| **已存在的上游补丁，只减不增** | 现存 4 处，见下表。不要新增第 5 处；能让某处退场时优先退场。 |
+| **已存在的上游补丁，只减不增** | 现存 5 处，见下表。不要新增第 6 处；能让某处退场时优先退场。 |
 | **不钉第三方工具版本** | UPX 等外部工具禁止在源码里写死版本号或 sha256（见 §4）。 |
 | **生产代码禁 `unwrap()`/`expect()`** | 与根 `AGENTS.md` 一致；锁定中毒等例外同样适用。 |
 | **不跑 codegen** | 不要运行 `flutter_rust_bridge_codegen`；SOS 也不用 protobuf codegen（协议类型全部来自 `base` crate）。 |
 
-### 现存的上游补丁（提交前用 `git diff --name-status origin/master...HEAD -- . ':!sos-client'` 核对，应只有这几项）
+### 现存的上游补丁
+
+提交前核对（**基准必须是 `upstream/master`**，且要先 `git fetch upstream`）：
+
+```powershell
+git diff --name-status upstream/master...HEAD -- . ':!sos-client'
+```
+
+应只有下表 5 项 + 新增的 `.github/workflows/sos-build.yml`（那是新文件，不是改上游）。
+**不要用 `origin/master` 做基准**：它是 fork 时的旧快照，实测落后 `upstream/master`
+114 个提交，用它对比会把上游那 114 个提交的改动全算成「我们的偏离」。
 
 | 文件 | 改动 | 为什么还在 |
 | --- | --- | --- |
@@ -43,6 +53,7 @@
 | `Cargo.toml` / `Cargo.lock` | `exclude` 加 `sos-client`；`tray-icon` 补 `rev` | 可解析性必需（见 §3） |
 | `src/lib.rs`、`src/server.rs` | 把 `server` / `clipboard` / `clipboard_service` / `service` 改成 `pub mod` | `sos-client` 直接调 `librustdesk::server::clipboard_service`、`librustdesk::clipboard`、`librustdesk::service` |
 | `src/lib.rs` 的 `kcp_stream` | 由 `pub mod kcp_stream;` 公开 | UDP 打洞要调 `librustdesk::kcp_stream::KcpStream::accept`；上游没有别的公开入口（`common::punch_udp` 本来就是 pub）。退场条件：上游把 KCP 收进 `hbb_common` 或提供公开封装 |
+| `README.md` | 文件最顶部加一段「本仓库是 RustDesk SOS」的引导 | 仓库自用：让人一进来就分得清上游说明与本项目的构建文档（`sos-client/README.md`）。纯新增 8 行、不改上游任何内容，合并上游时无冲突面 |
 
 已退场的补丁（留一行记录，防止有人照着旧资料又加回来）：
 
@@ -584,7 +595,7 @@ ConnectionRefused = 降档；其余 = 重建（连续 5 次才降档）。
 - 提交前自检：
   - `git status --short` 干净；
   - `cargo check --all-targets`（在 `sos-client` 内）零 SOS 侧警告；
-  - `git diff --name-status origin/master...HEAD -- . ':!sos-client'` 与 §1 的表吻合。
+  - `git diff --name-status upstream/master...HEAD -- . ':!sos-client'` 与 §1 的表吻合。
 - `.vscode/`、`sos-client/tools/`、`sos-client/dist/`、`*/target/` 都不入库。
 - 换行：`.gitattributes` = `* text=auto` + `core.autocrlf=true`，
   `warning: LF will be replaced by CRLF` 是预期噪音。
