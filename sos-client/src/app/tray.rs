@@ -42,6 +42,7 @@ mod win32_impl {
 
     const MENU_SHOW_ID: u16 = 100;
     const MENU_SHOW_PASSWORD: u16 = 101;
+const MENU_CHANGE_PASSWORD: u16 = 102;
     const MENU_EXIT: u16 = 6;
 
     struct TrayState {
@@ -203,6 +204,14 @@ mod win32_impl {
                         let _ = open_clipboard_and_set_text(&pwd);
                     }
                 }
+                MENU_CHANGE_PASSWORD => {
+                    // 菜单在这种情况下不显示；守住这一层是防止以后的改动绕过上面的条件。
+                    if crate::app::config::password_is_fixed() {
+                        log::warn!("[TRAY] change-password requested with a fixed CLI password, ignoring");
+                    } else {
+                        change_password(hwnd);
+                    }
+                }
                 MENU_EXIT => {
                     let _ = state.tx.send(TrayCommand::Exit);
                 }
@@ -241,19 +250,48 @@ mod win32_impl {
 
     fn build_tip_text() -> String {
         let device_id = get_device_id();
+        // `--password` 固定时一律不显示：那一份是用户在命令行给的，不需要从屏幕上念。
         let pwd = crate::app::config::get_current_password();
-        if pwd.is_empty() {
+        if pwd.is_empty() || crate::app::config::password_is_fixed() {
             format!("RustDesk SOS\nID: {}", device_id)
         } else {
             format!("RustDesk SOS\nID: {}\n密码: {}", device_id, pwd)
         }
     }
 
+    /// 托盘「更换密码」：生成新密码、刷新显示、同步给 SYSTEM 子进程。
+    ///
+    /// 鉴权发生在子进程（会话运行时在那），所以**必须**同步过去，否则只是改了个显示。
+    /// 顺序上先写本地再发消息：发送是入队不等回执，本地是唯一真相源。
+    unsafe fn change_password(hwnd: HWND) {
+        let pwd = crate::app::config::generate_temp_password();
+        crate::app::config::set_current_password(pwd.clone());
+
+        match crate::app::run::control_server() {
+            Some(server) => {
+                if !server.send(&crate::ipc::control::ControlMsg::SetPassword {
+                    password: pwd.clone(),
+                }) {
+                    log::warn!("[CTRL] failed to push the new password to the sub-process");
+                }
+            }
+            None => {
+                // 通道没建好（子进程没起来）：新密码只影响托盘显示，登录仍用旧密码。
+                log::warn!("[CTRL] control channel is down, the new password is not live");
+            }
+        }
+
+        log::info!("Temporary password changed from the tray");
+        // 立刻把新密码摆到用户眼前：他可能正照着托盘念给电话那头的人听。
+        show_info_balloon(hwnd);
+        update_tip(hwnd);
+    }
+
     /// 弹出气泡通知显示设备 ID 与当前密码（双击托盘图标触发）
     unsafe fn show_info_balloon(hwnd: HWND) {
         let device_id = get_device_id();
         let pwd = crate::app::config::get_current_password();
-        let body = if pwd.is_empty() {
+        let body = if pwd.is_empty() || crate::app::config::password_is_fixed() {
             format!("ID: {}", device_id)
         } else {
             format!("ID: {}\n密码: {}", device_id, pwd)
@@ -289,19 +327,30 @@ mod win32_impl {
                 windows::core::PCWSTR(id_wide.as_ptr()),
             );
 
-            let pwd = crate::app::config::get_current_password();
-            let pwd_display = if pwd.is_empty() {
-                "密码: (未设置)\0".to_string()
-            } else {
-                format!("密码: {}\0", pwd)
-            };
-            let pwd_wide: Vec<u16> = pwd_display.encode_utf16().collect();
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                MENU_SHOW_PASSWORD as usize,
-                windows::core::PCWSTR(pwd_wide.as_ptr()),
-            );
+            // 密码由 `--password` 固定时，两项都不显示：用户自己刚敲的值不必再摆出来，
+            // 托盘按钮也不该悄悄改掉命令行声明的东西（子进程用的是同一份）。
+            if !crate::app::config::password_is_fixed() {
+                let pwd = crate::app::config::get_current_password();
+                let pwd_display = if pwd.is_empty() {
+                    "密码: (未设置)\0".to_string()
+                } else {
+                    format!("密码: {}\0", pwd)
+                };
+                let pwd_wide: Vec<u16> = pwd_display.encode_utf16().collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_SHOW_PASSWORD as usize,
+                    windows::core::PCWSTR(pwd_wide.as_ptr()),
+                );
+
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_CHANGE_PASSWORD as usize,
+                    windows::core::w!("更换密码"),
+                );
+            }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(

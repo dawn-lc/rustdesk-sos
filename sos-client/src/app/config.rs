@@ -10,9 +10,30 @@ use std::sync::Mutex;
 use winreg::enums::*;
 use winreg::RegKey;
 
-// ── 内存中的临时密码（不写入注册表，每次启动/连接断开后重新生成） ──
+// ── 内存中的临时密码（不写入注册表） ──
+//
+// 启动时由 `--password` 或随机值初始化；之后用户可以从托盘右键「更换密码」更换（那条路径
+// 会经 `ControlMsg::SetPassword` 同步给 SYSTEM 子进程）。传了 `--password` 时托盘不提供
+// 这两个入口 —— 见 `password_is_fixed()`。
 
 static CURRENT_PASSWORD: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+
+/// 密码是否来自命令行 `--password`。
+///
+/// 用户显式在命令行给了密码，就表示「这一份由我固定」。此时托盘**不显示**密码项、
+/// 也不提供「更换密码」：既没必要把用户自己刚敲的值再摆出来，也不该让一个托盘按钮
+/// 悄悄改掉命令行声明的东西。
+static PASSWORD_IS_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 记录密码是否由 `--password` 固定（只在主进程启动时设置一次）。
+pub fn set_password_is_fixed(fixed: bool) {
+    PASSWORD_IS_FIXED.store(fixed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 密码是否由 `--password` 固定。
+pub fn password_is_fixed() -> bool {
+    PASSWORD_IS_FIXED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// 获取当前内存中的临时密码
 pub fn get_current_password() -> String {
@@ -32,7 +53,7 @@ pub fn set_current_password(pwd: String) {
     crate::app::tray::notify_password_changed();
 }
 
-/// 生成随机临时密码（8 位字母数字）
+/// 生成随机临时密码：**6 位纯数字**（便于在电话里念给技术人员）。
 pub fn generate_temp_password() -> String {
     use hbb_common::rand::Rng;
     (0..6)

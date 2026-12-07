@@ -469,15 +469,21 @@ fn clear_login_failures(peer_addr: &str) {
 fn password_matches(config: &SosConfig, salt: &str, challenge: &str, received: &[u8]) -> bool {
     use hbb_common::sha2::{Digest, Sha256};
 
-    let password_to_check = if !config.password.is_empty() {
-        config.password.clone()
-    } else {
+    // 以 `CURRENT_PASSWORD` 为准：它由主进程在启动时用 `--password` 或随机值初始化，
+    // 之后用户可以从托盘「更换密码」改掉（经 `ControlMsg::SetPassword` 同步过来）。
+    // 不能优先用 `config.password` —— 那是启动命令行里那份，改了它也不会变，
+    // 于是「更换密码」只会改到托盘显示、实际能登录的还是旧密码。
+    let password_to_check = {
         let current = crate::app::config::get_current_password();
         if current.is_empty() {
-            log::warn!("[AUTH] no password configured, denying access");
+            config.password.clone()
+        } else {
+            current
         }
-        current
     };
+    if password_to_check.is_empty() {
+        log::warn!("[AUTH] no password configured, denying access");
+    }
     if password_to_check.is_empty() {
         return false;
     }

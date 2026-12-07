@@ -103,6 +103,11 @@ pub enum ControlMsg {
     CliprdrToHost { conn_id: i32, data: Vec<u8> },
     /// 主进程 OLE 引擎产生的 cliprdr 消息 → 子进程转给控制端。载荷同上。
     CliprdrFromHost { data: Vec<u8> },
+    /// 主进程换了临时密码 → 子进程立刻改用新密码鉴权。
+    ///
+    /// 鉴权在子进程（会话运行时在那），而托盘在主进程 —— 没有这条消息，用户点「更换
+    /// 密码」只会改到托盘显示，实际能登录的还是旧的。
+    SetPassword { password: String },
 }
 
 const TAG_CONSENT_REQ: u8 = 1;
@@ -117,6 +122,7 @@ const TAG_CLIPRD_OPEN: u8 = 9;
 const TAG_CLIPRD_CLOSE: u8 = 10;
 const TAG_CLIPRD_TO_HOST: u8 = 11;
 const TAG_CLIPRD_FROM_HOST: u8 = 12;
+const TAG_SET_PASSWORD: u8 = 13;
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
@@ -237,6 +243,10 @@ impl ControlMsg {
                 out.push(TAG_CLIPRD_FROM_HOST);
                 put_bytes(&mut out, data);
             }
+            ControlMsg::SetPassword { password } => {
+                out.push(TAG_SET_PASSWORD);
+                put_bytes(&mut out, password.as_bytes());
+            }
         }
         out
     }
@@ -292,6 +302,9 @@ impl ControlMsg {
             }),
             TAG_CLIPRD_FROM_HOST => Some(ControlMsg::CliprdrFromHost {
                 data: get_bytes(buf, &mut pos)?,
+            }),
+            TAG_SET_PASSWORD => Some(ControlMsg::SetPassword {
+                password: String::from_utf8(get_bytes(buf, &mut pos)?).ok()?,
             }),
             _ => None,
         }
@@ -489,6 +502,15 @@ impl ControlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_password_round_trips() {
+        // 空密码也要能往返：托盘生成的是 6 位数字，但别让协议对长度有隐含假设。
+        for pwd in ["123456".to_string(), String::new(), "пароль-密码".to_string()] {
+            let msg = ControlMsg::SetPassword { password: pwd };
+            assert_eq!(ControlMsg::decode(&msg.encode()), Some(msg));
+        }
+    }
 
     #[test]
     fn consent_request_round_trips() {

@@ -208,8 +208,11 @@ pub async fn run() -> ResultType<()> {
     // 会话运行时在 SYSTEM 子进程里，密码真正生效的地方在那里；本进程这一份只用于托盘显示，
     // 并要经命令行透传给子进程（见 5.）。两边必须同值 —— 用户是照托盘念给技术人员的。
     //
-    // 注意：临时密码不再随连接断开刷新。轮换出来的新密码没法同步回父进程的托盘（控制通道
-    // 里没有这类消息），照旧轮换只会让托盘显示一个已经失效的密码，比不轮换更糟。
+    // 默认**不**随连接断开自动轮换：轮换出来的新密码没法主动告诉用户，用户正照着托盘上
+    // 那个念，会把人锁在门外。改为用户从托盘右键「更换密码」显式触发 —— 那条路径经
+    // `ControlMsg::SetPassword` 同步给子进程，同时刷新托盘显示。
+    // 传了 `--password` 就是「用户固定了这一份」：托盘据此不显示密码项、也不给更换入口。
+    crate::app::config::set_password_is_fixed(!config.password.is_empty());
     let temp_pwd = if !config.password.is_empty() {
         config.password.clone()
     } else {
@@ -217,7 +220,7 @@ pub async fn run() -> ResultType<()> {
     };
     crate::app::config::set_current_password(temp_pwd.clone());
     if config.password.is_empty() {
-        log::info!("Temporary password (fixed until exit): {}", temp_pwd);
+        log::info!("Temporary password (changeable from the tray): {}", temp_pwd);
     } else {
         log::info!("Using fixed CLI password");
     }

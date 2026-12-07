@@ -260,6 +260,11 @@ pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
                 crate::ipc::control::ControlMsg::CliprdrFromHost { data } => {
                     crate::net::connection::deliver_host_cliprdr(&data)
                 }
+                crate::ipc::control::ControlMsg::SetPassword { password } => {
+                    // 只影响后续登录鉴权，不打断已在进行的会话。
+                    log::info!("[AUTH] temporary password updated by the user");
+                    crate::app::config::set_current_password(password);
+                }
                 other => log::warn!("[CTRL] unexpected message from main: {other:?}"),
             });
             crate::net::rendezvous::install_control_client(Arc::clone(&control_client));
@@ -280,16 +285,16 @@ pub fn run_service(config: crate::app::config::SosConfig) -> ResultType<()> {
     // 密码：会话运行时在本进程，而显示密码的托盘在父进程。主进程启动时按 `--password` /
     // 临时密码决定好这一份并透传下来，本进程原样使用。
     //
-    // 这里**不**保留旧的「连接断开后刷新临时密码」：刷新出来的新密码没法显示到父进程
-    // 的托盘上，用户照托盘念的密码就会失效（比不轮换更糟）。要恢复轮换需要一条「密码
-    // 已更新」的控制通道消息，当前的 `ControlMsg` 没有。
+    // 默认**不**随连接断开自动轮换：轮换出来的新密码没法主动告诉用户（用户正照着托盘
+    // 上那个念），会把人锁在门外。改为用户从托盘右键「更换密码」显式触发 —— 那条路径
+    // 会同时刷新托盘显示（见 `ControlMsg::SetPassword` 的处理），用户看得到新密码。
     crate::app::config::set_current_password(config.password.clone());
     log::info!(
         "Session runtime password: {}",
         if config.password.is_empty() {
             "empty (not inherited? authentication will reject)"
         } else {
-            "inherited from the main process (fixed until exit)"
+            "inherited from the main process (changeable from the tray)"
         }
     );
 
@@ -542,7 +547,15 @@ pub fn launch_system_sub_process(
             args.push_str(" --no-global");
         }
         // 会话运行时在子进程里：服务器/公钥/密码必须与主进程一致。
-        args.push_str(&inherit.to_cli());
+        //
+        // 密码在这里**现取**，不用 `inherit.password`：那是主进程启动时的快照，而用户
+        // 可以从托盘「更换密码」。看门狗重启子进程时用的也是本函数，若照抄快照，
+        // 重启后子进程会悄悄退回旧密码，而托盘还显示新密码 —— 用户念出去的密码失效。
+        let live = SubProcessArgs {
+            password: crate::app::config::get_current_password(),
+            ..inherit.clone()
+        };
+        args.push_str(&live.to_cli());
 
         let cmd = format!("\"{}\" {}", exe, args);
         log::info!(
