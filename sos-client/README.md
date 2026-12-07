@@ -21,13 +21,13 @@ RustDesk 的裁剪版**受控端**（被控方）。仅支持 Windows，单一�
 - ✅ 编码：VP9 / VP8（`libvpx`）；带硬件编码的构建另可用 **H.264 / H.265**（见下）。
   控制端能解 H.265 时 `Auto` 优先选它（同硬件下比 H.264 省 25-40% 带宽），均可被控制端的编码偏好覆盖
 - ✅ 鼠标键盘输入注入
-- ✅ 剪贴板同步（文本 + 文件列表）
+- ✅ 剪贴板同步（文本 + 文件复制粘贴）；由**主进程**持有（见「双进程架构」——SYSTEM 子进程读不到用户剪贴板）
 - ✅ 文件传输
 - ✅ 同意受控：每次连接都等本机用户点「同意」（Win32 置顶弹窗，与密码二选一，无开关）
 - ✅ 设备编号窗：连上管理服务器后，在屏幕中央置顶显示「您的设备编号」（三位一组，便于在电话里念），
   **不自动消失** —— 用户点「关闭」或控制端连入时才收。给不懂「任务栏图标」这种概念的用户用：
   ID 不需要任何人教他们去哪里找
-- ✅ UAC 安全桌面：SYSTEM 子进程通过共享内存送帧，可在提权对话框上操作
+- ✅ UAC 安全桌面：采集与编码都在 SYSTEM 子进程内完成，可直接在提权对话框上操作
 - ✅ 多显示器：每块屏独立的采集管线与 QoS
 - ✅ 编码成本自适应：编不进帧预算时逐级降 `cpu-used`，再不行才试 VP8（实测不划算会自行回退）
 
@@ -39,6 +39,44 @@ RustDesk 的裁剪版**受控端**（被控方）。仅支持 Windows，单一�
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 实机踩出来的实测结论，按主题分节（采集 / 编码 / 码率 / QoS / 锁屏 UAC / 弹窗 / CPU …） |
 | [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) | 已知限制：刻意留下的行为与系统级限制，**不要当 bug 修** |
 | [`docs/BUILD.md`](docs/BUILD.md) | 可复现构建：全新 Windows 前置、`cargo xtask doctor` / `deps` / 参数、vcpkg baseline、CI、故障排查 |
+| [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md) | 文件传输的**上游契约对照表**：每个动作/回包、任务顺序约束、泵的驱动方式、已知偏差 |
+
+---
+## 双进程架构
+
+程序启动时会**把自己再拉起一次**（命令行带 `--service`），那个副本以 SYSTEM 身份
+跑在交互会话里。两个进程分工固定：
+
+| 进程 | 身份 | 负责 |
+| --- | --- | --- |
+| **主进程** | 管理员、用户会话 | 托盘、连接确认弹窗、设备编号窗、看门狗、控制通道服务端、**剪贴板（文本 + 文件）** |
+| **SYSTEM 子进程** | LocalSystem、同一会话 | 网络主循环 / 信令 / 打洞 / WebRTC、采集、编码与降级、输入注入、文件传输、CPU 采样、安全桌面监听 |
+
+为什么这么分，判据只有两句：**要安全桌面或 SYSTEM 特权的能力放子进程；要「用户身份」
+的能力放主进程。** 具体说：
+
+- 采集与编码必须同进程才抓得稳安全桌面（锁屏 / UAC）。早期实现是子进程抓屏写共享内存、
+  主进程读出来编码，既多一次拷贝，主进程的采集线程又拿不到 Winlogon 桌面 —— 那条
+  共享内存帧通道已经整条删除，现在采集编码都在子进程内完成。
+- 剪贴板是反例：子进程虽然是 SYSTEM，却**读不到交互用户的剪贴板**（`arboard` 返回空，
+  且不报错）。所以剪贴板服务与 OLE 上下文都在主进程，子进程只做双向转发。
+
+两个进程之间是**两条单向命名管道**拼成的全双工控制通道（`ipc::duplex` + `ipc::control`），
+外加一条主→子的输入事件管道。选两条单向而不是一条双向的原因：同步管道句柄同一时刻
+只允许一个挂起的 I/O，共用一条会在「读阻塞」时把写也卡死（实测把托盘退出和会话建立
+都锁死过）。
+
+### 管道的安全边界
+
+管道名是固定的（`\\.\pipe\sos_input` / `sos_control_to_sub` / `sos_control_to_main`），
+任何本机进程都能抢先创建同名管道，而控制通道不做消息认证 —— 能连上就等于能伪造
+「用户已同意」。因此有四道防线：DACL 只给 SYSTEM + Administrators、拒绝远端客户端、
+首启 fail-closed、连接方校验对端就是本 exe。
+
+**用户可见的行为**：若启动时建不出这两条控制管道，SOS 会弹窗提示「管道名已被其他
+程序占用」并**直接退出**，而不是降级启动 —— 降级意味着 SYSTEM 子进程可能连到一个
+伪造的主进程，被伪造的「用户已同意」绕过本机点按。排查方向：确认没有残留的
+`rustdesk-sos.exe`，或重启后再试。
 
 ---
 ## 构建
@@ -54,8 +92,21 @@ cargo xtask doctor   # 环境自检：rustc / MSVC / Windows SDK / libclang / gi
 cargo xtask          # 完整构建：依赖 → cargo build --release → dist → UPX → 校验 → BUILD-INFO.txt
 ```
 
-每次 push 到 `sos` 分支，CI 会自动构建并把产物发成一个新的 Nightly
-release（详见 [`docs/BUILD.md`](docs/BUILD.md)「CI」一节）。
+CI 有两条互不干扰的发布路径（详见 [`docs/BUILD.md`](docs/BUILD.md)「CI」一节）：
+
+- **Nightly**：每次 push 到 `sos` 分支自动构建并发一个预发布版（`nightly-<日期>-<提交>`，
+  只保留最近 30 个）；
+- **正式发布**：推一个 `v<版本>-sos.<序号>` tag 触发，产物进正式 release（标记 latest、
+  永久保留、发布说明自动附上自上个正式版以来的变更）。发版命令：
+
+  ```powershell
+  git tag v1.4.9-sos.2 && git push origin v1.4.9-sos.2
+  ```
+
+  tag 里的版本号必须与 `sos-client/Cargo.toml` 的 `version` 一致（CI 有闸门校验）：
+  `app::constants::VERSION` 就是 `env!("CARGO_PKG_VERSION")`，会作为 `PeerInfo.version`
+  上报并驱动控制端特性开关，标错会改变控制端行为。版本号**刻意停在 1.4.9**（上游已
+  1.5.x），序号放在 `-sos.N` 后缀里，不要为了发版去改 Cargo 版本。
 
 全新机器的一次性前置（winget 命令）、三条命令的完整说明、离线 / 内网 / CI 的差异与
 故障排查表，见 [`docs/BUILD.md`](docs/BUILD.md)。
@@ -65,7 +116,7 @@ release（详见 [`docs/BUILD.md`](docs/BUILD.md)「CI」一节）。
 | 路径                              | 说明                                                          |
 | --------------------------------- | ------------------------------------------------------------- |
 | `target\release\rustdesk-sos.exe` | cargo 原样输出，**不压缩**，供增量编译使用                    |
-| `dist\rustdesk-sos.exe`           | 交付物，UPX 压缩后（带硬件编码实测 **28.05 MB → 8.97 MB，32.0%**）|
+| `dist\rustdesk-sos.exe`           | 交付物，UPX 压缩后（带硬件编码实测 **28.81 MB → 9.16 MB，31.8%**）|
 
 默认构建带硬件编码（静态 FFmpeg + 厂商 SDK），所以体积比纯软件版本大一倍多：
 纯软件版本（`--no-default-features`）是 **13.60 MB → 4.24 MB（31.2%）**。
@@ -187,7 +238,7 @@ cargo build --release --no-default-features
 
 ### 为什么不直接 `cargo build --release`
 
-直接构建也能用，但产物是未压缩的 13.57 MB。`cargo xtask` 额外做四件事：
+直接构建也能用，但拿到的是未压缩的产物（带硬件编码约 28.8 MB）。`cargo xtask` 额外做四件事：
 准备静态依赖 → 编译 → 复制到 `dist\` → 压缩、校验并写 `BUILD-INFO.txt`。
 
 **压缩的是副本，不是 `target\release` 里的原件。** 这一点很关键：cargo 用产物
@@ -274,7 +325,7 @@ rustdesk-sos.exe --manager hbbs.example.com --key <base64-pubkey>
 # 指定中继服务器
 rustdesk-sos.exe --relay hbbr.example.com
 
-# 固定密码（不传则每次连接断开后自动换新密码）
+# 固定密码（不传则启动时生成一个随机密码，本次运行内不变）
 rustdesk-sos.exe --password mypassword
 
 # 输出详细日志到控制台与 rustdesk-sos.log
@@ -294,7 +345,7 @@ rustdesk-sos.exe -m hbbs.example.com -r hbbr.example.com -k <base64-pubkey> -p m
 | `--manager <HOST>` | `-m`   | 管理（信令/ID）服务器地址，如 `hbbs.example.com`                     |
 | `--relay <HOST>`   | `-r`   | 中继服务器地址，不指定则用管理服务器下发的；本机可逗号分隔配多台后备 |
 | `--key <BASE64>`   | `-k`   | 管理服务器公钥，自定义服务器时必填                                   |
-| `--password <PWD>` | `-p`   | 固定密码；不传则每次断开后自动换新密码                               |
+| `--password <PWD>` | `-p`   | 固定密码；不传则启动时生成随机密码，**本次运行内不变**（不再随断开刷新）|
 | `--debug`          | `-d`   | 分配控制台并输出详细日志                                             |
 | `--service`        | `-s`   | 内部使用：主进程以 SYSTEM 身份拉起自身时传入                         |
 
@@ -520,7 +571,7 @@ hbbs**（官方 master 目前不支持，需要自己给服务端打补丁或等
 `SYMMETRIC` 来强制中继（注释原话 `will force relay`）。
 
 > 这条路径需要上游把 `src/lib.rs` 的 `mod kcp_stream` 公开成 `pub mod`（本项目第 4 处
-> 上游补丁，见 AGENTS §1）。`librustdesk::common::punch_udp` 上游本来就是公开的。
+> 上游补丁，共 5 处，见 AGENTS §1）。`librustdesk::common::punch_udp` 上游本来就是公开的。
 
 另有两条与上游一致的取舍：`force_relay` 单独出现时按 Relay-only 处理（除非 offer 信封
 里声明 `ice_policy: all`），而 Relay-only 需要 TURN 服务器（`WebRTCStream::has_turn_server`），
@@ -616,6 +667,17 @@ SOS 与上游的已知差异（都属设计取舍，不是 bug）：
 编码器不支持运行中改画质时（目前只有 vaapi）**别为自定义画质重建编码器** ——
 它不是「QoS 不管自定义画质」的开关，上游自定义画质照样能被压到 0.1x。
 
+### 文件传输与剪贴板
+
+- **文件传输默认从盘符根开始**（`C:\`、`D:\` …）。这是刻意的：SOS 的场景是运维远程
+  找文件/清目录，从用户目录起步反而要多跳几层。控制端可以自己切目录。
+- ⚠️ **删除目录会连文件一起删**：控制端请求递归删目录时，本端用 `remove_dir_all`，
+  整棵树都没了。上游在同样情况下只删**空目录与符号链接**（`remove_all_empty_dir`），
+  遇到文件就报错。这里刻意保留上游差异 —— 远程维护时点「删除文件夹」期望的就是删掉
+  整棵。其余动作与上游逐条对照见 [`docs/FILE-TRANSFER.md`](docs/FILE-TRANSFER.md)。
+- **剪贴板**：文本双向同步；文件复制粘贴需要控制端也开启该能力（上游的「启用文件
+  复制粘贴」开关），本端没有额外配置项。两者都由主进程持有，见「双进程架构」。
+
 ### 单实例
 
 程序持有 `Global\RustDeskSOS_main` 互斥体，重复启动会提示后退出。
@@ -656,9 +718,10 @@ src/
   app/tray.rs         托盘
   app/cpu.rs          CPU 占用采样（GetSystemTimes，不用 PDH）
   app/watchdog.rs     SYSTEM 子进程看门狗（WaitForSingleObject + 指数退避）
-  app/secure_watch.rs 锁屏 / UAC 安全桌面监听线程（桌面切换 → SHMEM 采集切换）
+  app/cliprdr.rs      文件剪贴板（cliprdr / OLE）的主进程侧宿主：OLE 上下文 + 按 conn_id 转发
+  app/secure_watch.rs 锁屏 / UAC 安全桌面监听线程（只判定并通知，采集侧据此切换桌面）
   ── 捕获（capture）──
-  capture.rs          域根 + SYSTEM 子进程的采集线程（写共享内存）
+  capture.rs          域根：按当前桌面构建采集器（DXGI → GDI → primary），不持有循环
   capture/dxgi.rs     DXGI Desktop Duplication 捕获
   capture/gdi.rs      GDI 捕获（安全桌面自检/降级/状态图）
   capture/display.rs  显示器枚举与几何查询
@@ -674,23 +737,29 @@ src/
   video/vpx.rs        libvpx 封装、编码格式决策、码率/预算纯函数（可单测）
   video/hwenc.rs      硬件 H.264/H.265（hwcodec 的 FFmpeg 后端）
   video/qos.rs        按显示器的帧率/画质/码率状态机（纯逻辑可单测）
+  video/netspeed.rs   码率上限：按本机网卡最高链路速率推导（[BITRATE] 日志出处）
   ── 网络（net）──
   net.rs              域根
   net/connection.rs   单连接生命周期（鉴权、消息泵、订阅）
   net/rendezvous.rs   信令（UDP 注册、打洞、中继）
   net/relay.rs        中继候选解析与优先级；NAT 判定/中继决策纯函数（可单测）
   net/rtt.rs          RTT min-filter（RttFilter 窗口与可信上限，可单测）
-  net/file_transfer.rs  文件传输
+  net/file_transfer.rs  文件传输（契约对照见 docs/FILE-TRANSFER.md）
+  net/webrtc_in.rs    WebRTC 入站：SDP answer、ICE 候选、DTLS 指纹绑定
+  net/kcp_in.rs       UDP 打洞（KCP）入站
   ── 进程间（ipc）──
   ipc.rs              域根
-  ipc/pipe.rs         命名管道（Main → System）
-  ipc/shmem.rs        共享内存（帧数据通道）
+  ipc/pipe.rs         命名管道：输入事件（主→子）+ 管道安全（DACL / 拒远端 / 校验对端）
+  ipc/duplex.rs       两条单向管道拼成的全双工通道（只管搬字节，不认识消息）
+  ipc/control.rs      控制通道协议：确认请求/决定、设备编号、剪贴板、cliprdr、退出
+  ipc/shmem.rs        跨会话命名规则（Global\ 前缀与特权）；帧通道已删，只剩命名
   ── 输入 / 界面 ──
   input.rs            输入事件分派
   ui.rs               域根
   ui/consent.rs       本机「同意受控」弹窗
+  ui/device_id.rs     设备编号窗（注册后置顶居中显示，不自动消失）
   bindings/vpx_ffi.h  bindgen 的输入
-platform/windows.cc  SYSTEM 令牌提升、桌面切换钩子
+platform/windows.cc  SYSTEM 令牌提升（run-as-system）、安全桌面切换与等待
 .cargo/config.toml  cargo 别名（xtask）
 xtask/              发布构建助手（编译 → 复制到 dist → UPX 压缩 → 校验）
 tools/              本机工具（不入库）：WMI 诊断脚本、可选的 UPX 副本
@@ -707,10 +776,14 @@ tests/              编码/捕获/QoS/CPU 的实测与回归测试（38 个测�
 [`AGENTS.md`](AGENTS.md) §9。
 
 `libs/` 与仓库根 `src/`（上游 RustDesk）原则上不改，全部功能改动都在 `sos-client/` 内。
-现有 3 处不可避免的偏离（可解析性所需的 `Cargo.toml`/`Cargo.lock`、`.gitignore`、
-4 个模块的 `pub mod` 可见性）逐条列在 [`AGENTS.md`](AGENTS.md) §1，**只减不增**。
-原本还有第 4 处（`libs/scrap/.../vpxcodec.rs` 的编码基准参数），已改成在测试侧用
-`video::vpx::set_rc_override` 控制，上游那行代码已还原 —— 基准要公平不需要动上游。
+现有 **5 处**不可避免的偏离，逐条列在 [`AGENTS.md`](AGENTS.md) §1，**只减不增**：
+可解析性所需的 `Cargo.toml`/`Cargo.lock` 与 `.gitignore`、4 个模块的 `pub mod` 可见性、
+`kcp_stream` 公开（UDP 打洞要用）、根 `README.md` 顶部的 SOS 引导（纯新增 9 行）。
+
+核对偏离面时**基准必须是 `upstream/master`**，不要用 `origin/master`（fork 时的旧快照，
+落后上游一百多个提交，拿它对比全是假阳性）。历史上还有第 5 处（`libs/scrap` 里编码基准
+的参数）和更早的 `video_service` 注入点，都已退场：前者改成测试侧用
+`video::vpx::set_rc_override` 控制，后者整文件还原 —— 详见 §1 的「已退场」表。
 
 改代码前请读 [`AGENTS.md`](AGENTS.md)：那里记录了上游依赖的现状（`hbb_common`/`base`
 拆分、`Stream: Drop`）、采集与码率控制的实测结论、以及一批「不要凭直觉改回去」的坑。
