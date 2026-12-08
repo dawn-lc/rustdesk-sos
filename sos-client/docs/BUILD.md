@@ -121,6 +121,24 @@ aom 3.13.3 / libyuv 1916。`ensure()` 只检查 `vpx.lib` 等文件在不在，�
 > 判断哪些包要重装，而不是「看文件在不在」；它另外用 `VCPKG_COMMIT_ID` 把工具提交也钉住。
 > 我们保留自己的一套（xtask + baseline），但补上了同样的「版本必须对得上」这条。
 
+### 对齐依赖之后仍不一致的部分（实测）
+
+上面那条校验只保证**依赖版本**一致。2026-12-08 按 baseline 重装依赖后再比一次，
+剩余的 `.text` 差异从 190 KB 变成 **227 KB**（本地 22,262,272 / CI 22,035,456），
+`.rsrc`、`.reloc` 已完全一致。剩下的差异来自**没被钉住的工具链**：
+
+| 未钉住的东西 | 本次实测差异 | 为什么没钉 |
+| --- | --- | --- |
+| MSVC 工具集 | 本机 VS 18 Community（14.51.36231） / CI VS 2022 17.14.45 | 上游也不钉；钉死会让「换台机器」变成「先装指定版本 VS」。编译器的代码生成差异无法靠源码消除 |
+| Windows SDK | 10.0.26100（本机） | 同上 |
+| UPX 版本 | 本机 5.3.0 / CI 5.3.1 | 刻意跟随最新版（见下），只影响压缩后字节 |
+| 源码绝对路径 | `D:\code\rustdesk` vs `D:\a\rustdesk-sos\…` | 进 `.rdata` 与 panic 信息 |
+| PE 链接时间戳 | 必然不同 | 逐字节相同的前提是 `/Brepro`，Cargo 不传 |
+
+所以：**「依赖一致」不等于「逐字节一致」**。发布产物以 CI 为准 —— 本机构建用来验证功能，
+不要用它的哈希去对发布版。真要逐字节复现，得再补上一整套（钉 VS 版本、`/Brepro`、
+`--remap-path-prefix`），上游没做，我们也不做。
+
 **只编 Release**：`vcpkg-triplets/x64-windows-static.cmake` 用同名 overlay 三元组覆盖内置的
 `x64-windows-static`，设 `VCPKG_BUILD_TYPE release`。内置三元组会把每个包**编两遍**
 （Release + Debug），而我们只链接 `installed/<triplet>/lib` 的 release 库 —— 实测 FFmpeg
