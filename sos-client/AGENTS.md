@@ -550,6 +550,10 @@ ConnectionRefused = 降档；其余 = 重建（连续 5 次才降档）。
   `enc_bench` `codec_cost` `gdi_bench` `hw_bitrate_limit`。**新增基准请照此办理**（`#[test]` 下面加
   `#[ignore = "实机基准…"]`），别塞进默认流程。
 - 实机基准的数值随机器变化，作用只是「同机 A/B 对比」，不要按注释里的数字断言。
+  **跑时间型基准（`enc_bench` / `hw_vs_sw_bench` / `vpx_enc_throughput` / `periodic_cost`）
+  前必须确认本机没有活跃的远程会话、没有别的 `rustdesk-sos.exe` 在跑** —— 实测过一次
+  事故：机器正被远程控制时测硬件 vs 软件编码，硬件那组拿到第二份并发负载，结论从
+  「快 11%~17%」翻成「慢 32%~40%」，与库版本无关（详见 [`docs/PITFALLS.md`](docs/PITFALLS.md)「码率控制」）。
 - **采集类测试都要能在「抓不到帧」的环境里优雅跳过**（锁屏 / 会话断开 / 同一个二进制里
   两个测试抢 DXGI duplication —— 每个输出只允许一个）：
   * 先做**前置探测**（跑几百毫秒动画窗口再试着抓几帧），一帧都抓不到就打印 `[skip]` 后
