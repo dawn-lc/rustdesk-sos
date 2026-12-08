@@ -80,6 +80,7 @@ vcpkg 根/提交/版本、baseline、静态库 x/y 就绪、子模块是否初�
 | Rust 版本 | `sos-client/rust-toolchain.toml` | 唯一版本来源；CI 与本机都读它，工作流里**不再写第二处** |
 | 依赖锁 | `sos-client/Cargo.lock` | 自带锁文件（独立 Cargo 项目） |
 | CI 的 action | `.github/workflows/sos-build.yml` | action 钉提交 SHA |
+| `VCPKG_ROOT` | `sos-client/.cargo/config.toml` 的 `[env]` | 指向 `.sos-build/vcpkg`（`relative = true`）。**不需要**机器级环境变量；显式设了环境变量时以环境变量为准（`cargo xtask --vcpkg-root` 走这条） |
 
 vcpkg 相关的三个开关，按场景选一个：
 
@@ -243,6 +244,7 @@ WebRTC 等），所以工作流给构建步骤 90 分钟上限、job 120 分钟�
 | `doctor` 提示「vcpkg 检出不在 baseline 上」 | 复用了别的检出（`VCPKG_ROOT` 指向旧树），或该树不是 git 检出 | 去掉 `VCPKG_ROOT` 让 xtask 自备一份（推荐）；或 `--vcpkg-root` 到干净目录；确认要混用再加 `--allow-mismatched-vcpkg` |
 | 冷装依赖报 `curl operation failed with error code 35 (SSL connect error)`，卡在某个 port 的 `vcpkg_download_distfile` | 该 port 从 `raw.githubusercontent.com` 取文件，而本机连不上它（无代理时常见） | 配代理（`HTTPS_PROXY=http://127.0.0.1:<端口>`，注意是 `http://` 前缀）；或把已有的 `installed/` 树整份搬到 `.sos-build/vcpkg/installed` 复用（`vcpkg.exe` 会被缓存，不必重下） |
 | UPX 被安全软件拦 / `upx -t` 失败 | 杀软启发式拦截（UPX 壳 + 远程控制程序是经典组合） | `cargo xtask --no-upx` 出未压缩版；或把 `tools\upx\` 加白名单 |
+| `cargo test` / `cargo check` 报 `could not find native static library vpx` | 静态库目录没找到：`.cargo/config.toml` 的 `[env]` 指向 `.sos-build/vcpkg`，而那里还没装依赖 | 先 `cargo xtask deps`。若外部环境变量 `VCPKG_ROOT` 指向了别的树，会覆盖 config —— 清掉它（`Remove-Item Env:\VCPKG_ROOT`）|
 | `no such command: xtask` | 没在 `sos-client` 目录里执行 | `cd sos-client` 后重试（别名只在本目录生效） |
 
 更多设计取舍（为什么压副本而不是原地压、为什么不用 `build.rs` 压缩、签名必须在压缩之后）

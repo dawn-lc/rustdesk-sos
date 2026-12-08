@@ -10,3 +10,16 @@
 # 现在别名指向的是真正的 cargo 子命令（run），才成立。
 [alias]
 xtask = "run --manifest-path xtask/Cargo.toml --"
+
+# 静态依赖树的位置。
+#
+# 以前靠**机器级环境变量** VCPKG_ROOT 提供，副作用是它可能指向任意一棵树（本项目
+# 就栽过：指向一棵停在旧提交的树，装出 libvpx 1.15.2，与清单要的 1.16.0 不符，
+# 见 docs/BUILD.md §4）。现在固定在项目内，`cargo build` / `cargo test` /
+# build.rs / rust-analyzer 都能找到，不依赖任何外部环境变量。
+#
+# - `relative = true`：相对工作区根（sos-client/），换机器、换克隆路径都不用改；
+# - 不带 `force`：显式设了 VCPKG_ROOT 时以环境变量为准（`cargo xtask --vcpkg-root`
+#   也是通过命令环境覆盖它）。
+[env]
+VCPKG_ROOT = { value = ".sos-build/vcpkg", relative = true }

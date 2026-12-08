@@ -71,7 +71,7 @@ sos-client/
 ├── Cargo.lock
 ├── build.rs              winres 图标/版本 · cc 编译 windows.cc · bindgen 生成 libvpx 绑定
 │                        （只有绑定生成成功才置 `cfg(sos_vpx)`；缺它时 `lib.rs` 的 `compile_error!` 报原因）
-├── .cargo/config.toml    `cargo xtask` 别名 + 静态 CRT
+├── .cargo/config.toml    `cargo xtask` 别名 + `[env] VCPKG_ROOT`（静态 CRT 来自根的 .cargo）
 ├── .gitignore            dist/ · xtask/target/ · tools/
 ├── README.md             面向人的构建/运行说明
 ├── AGENTS.md             本文件（自动加载的开发指引，有字节预算）
@@ -248,7 +248,7 @@ sos_vpx;`，直接链接库，于是按域分层：
 | `sos-client/Cargo.toml` | 独立项目，`exclude` 排除，自带 `Cargo.lock` |
 | `sos-client/xtask/Cargo.toml` | 又一层独立 workspace，`cargo xtask` 用 |
 
-由此产生的三条硬事实：
+由此产生的四条硬事实：
 
 1. **`[patch]` / `[patch.crates-io]` 只在做解析的那个 workspace 根生效。**
    `sos-client` 是自己的根，所以上游 `[patch.crates-io]` 的每一项都必须在这里
@@ -257,7 +257,12 @@ sos_vpx;`，直接链接库，于是按域分层：
 2. **上游把某些 git 依赖的 `rev` 只写在根 `Cargo.lock` 里，不写在清单里。**
    `sos-client` 有独立锁文件，遇到这种依赖只能显式钉 `rev` 或用
    `cargo update -p <crate> --precise <rev>` 对齐到根锁记录的那个提交。
-3. **测试必须带绝对 `--manifest-path`，且不要先 `cd`。**
+3. **`VCPKG_ROOT` 由 `sos-client/.cargo/config.toml` 的 `[env]` 提供**（指向
+   `.sos-build/vcpkg`，`relative = true`），所以 `cargo build` / `cargo test` / build.rs /
+   rust-analyzer 都**不需要**任何机器级环境变量。**不要**再往系统里加 `VCPKG_ROOT`：
+   曾经那样做的代价是它指向了一棵停在旧提交的树，本地装出 libvpx 1.15.2 而发布版是
+   1.16.0（见 §4 与 [`docs/BUILD.md`](docs/BUILD.md) §4）。显式覆盖仍可用 `--vcpkg-root`。
+4. **测试必须带绝对 `--manifest-path`，且不要先 `cd`。**
    `cargo test --manifest-path d:\code\rustdesk\sos-client\Cargo.toml`。
    `Set-Location`/`cd` 会被某些工具链**静默剥掉**，于是 `--manifest-path Cargo.toml`
    解析成仓库根的清单 —— 跑的是上游 `rustdesk` 的 225 个单测，而不是 SOS 的 38 个
@@ -520,7 +525,7 @@ ConnectionRefused = 降档；其余 = 重建（连续 5 次才降档）。
 ## 9. 测试
 
 - 运行：`cargo test --manifest-path d:\code\rustdesk\sos-client\Cargo.toml`
-  （见 §3 第 3 条，别省 `--manifest-path`）。
+  （见 §3 第 4 条，别省 `--manifest-path`）。
   **解锁桌面约 25 秒，锁屏时约 80 秒**（差在采集类测试的空转预算，见下）。
 - `tests/support/` 放共用内容生成器（在子目录里，不会被当成测试目标）。
 - **集成测试走库，不要再 `#[path]` 直接包含源文件**：写成

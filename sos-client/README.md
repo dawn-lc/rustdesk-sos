@@ -171,6 +171,9 @@ cargo build --release --no-default-features
 - 但**构建机器**上要先有那份静态库。不用手动装：`cargo xtask` 会按
   `sos-client/vcpkg.json`（manifest 模式 + 固定 baseline）装到
   `$VCPKG_ROOT\installed\x64-windows-static` —— 正是 `hwcodec/build.rs` 写死的路径。
+  **这个 `$VCPKG_ROOT` 由 `sos-client/.cargo/config.toml` 的 `[env]` 自动提供**
+  （指向 `.sos-build/vcpkg`），所以 `cargo build` / `cargo test` 不需要你在系统里设任何
+  环境变量；显式设了环境变量时以环境变量为准。
   只想装依赖不编译：`cargo xtask deps`；用现成的 vcpkg 树：`--vcpkg-root <PATH>`；
   自己管 vcpkg：`--no-deps`。清单与取舍见 [`docs/BUILD.md`](docs/BUILD.md)。
 

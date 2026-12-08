@@ -5,7 +5,7 @@
 //!
 //! ## scrap 的缺陷 1：Unmap 与 ReleaseFrame 顺序颠倒
 //!
-//! ```ignore
+//! ```text
 //! fn unmap(&self) {
 //!     (*self.duplication.0).ReleaseFrame();      // 先释放 frame
 //!     if self.fastlane {
